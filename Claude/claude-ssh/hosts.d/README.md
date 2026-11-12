@@ -45,6 +45,7 @@ Claude 与 Codex 填同一个别名即可共用，无需再运行 setup-ssh。
 
 ```text
 hosts.d/
+├── linux-127-100.conf  # 192.168.127.100(复用别名 linux-127-100, atom_robot_test)
 ├── nvidia8_180.conf    # 10.17.8.180 Nvidia(复用别名 Nvidia-105-wlan)
 ├── robot31_105.conf    # 192.168.31.105 机器人从机
 ├── gpu-box.conf        # 192.168.1.50  GPU 训练服务器
@@ -54,9 +55,9 @@ hosts.d/
 使用：
 
 ```bash
-./remote-claude.sh mount nvidia8_180      # 挂载 Nvidia
-./remote-claude.sh gen-claude-md nvidia8_180  # 生成 CLAUDE.local.md
-./remote-claude.sh claude nvidia8_180     # 编辑 Nvidia 上的代码
-./remote-claude.sh mount-all             # 一次挂载全部
-./remote-claude.sh status                # 查看全部状态
+./remote-claude.sh open linux-127-100     # 一键编辑 atom_robot_test
+./remote-claude.sh check linux-127-100    # 诊断连通性
+./remote-claude.sh open nvidia8_180       # 一键编辑 Nvidia 上的代码
+./remote-claude.sh mount-all              # 一次挂载全部
+./remote-claude.sh status                 # 查看全部状态
 ```

@@ -20,9 +20,9 @@
 ┌──────────────────────────────────────────────────────────┐
 │  remote-claude.sh / remote-codex.sh (多主机管理器)        │
 │                                                           │
-│  hosts.d/nvidia8_180.conf  ──> SSHFS ──> Nvidia (10.17.8.180) │
-│  hosts.d/robot31_105.conf  ──> SSHFS ──> 机器人 (31.105)     │
-│  hosts.d/gpu-box.conf     ──> SSHFS ──> GPU 服务器        │
+│  hosts.d/linux-127-100.conf ──> SSHFS ──> linux (192.168.127.100) │
+│  hosts.d/nvidia8_180.conf   ──> SSHFS ──> Nvidia (10.17.8.180)    │
+│  hosts.d/robot31_105.conf   ──> SSHFS ──> 机器人 (31.105)         │
 │                                                           │
 │  Claude Code / Codex ──> 本地挂载点 ──> 编辑远程文件       │
 │                      └─> ssh 别名   ──> 执行远程命令       │
@@ -90,12 +90,13 @@ sudo apt install openssh-server && systemctl enable --now ssh
 ### 用 Claude Code（claude-ssh）
 
 ```bash
-cd ~/Documents/AI_Code/Claude/claude-ssh
+cd /path/to/AI_Code/Claude/claude-ssh
 
-./remote-claude.sh mount nvidia8_180        # 1. 挂载远程目录（已复用 SSH 别名 Nvidia-105-wlan）
-./remote-claude.sh gen-claude-md nvidia8_180 # 2. 生成 CLAUDE.local.md（告知远程命令执行方式）
-./remote-claude.sh claude nvidia8_180       # 3. 启动 Claude Code 编辑远程代码
-./remote-claude.sh umount nvidia8_180       # 用完卸载
+# 推荐一键（自动挂载 + 生成 CLAUDE.local.md + 启动）
+./remote-claude.sh open linux-127-100       # 192.168.127.100 / atom_robot_test
+./remote-claude.sh open nvidia8_180         # 10.17.8.180 / atom（复用 Nvidia-105-wlan）
+./remote-claude.sh check linux-127-100      # 诊断 SSH/目录/挂载
+./remote-claude.sh umount linux-127-100     # 用完卸载
 ```
 
 ### 用 Codex（codex-ssh）
@@ -146,11 +147,14 @@ cd ~/Documents/AI_Code/Codex/codex-ssh
 
 | 操作 | claude-ssh | codex-ssh |
 |------|-----------|-----------|
+| **一键启动** | `open <别名> [-y]` / `o` | — |
+| 诊断连通性 | `check [别名]` / `ck` | — |
 | 列出所有主机 | `list` / `ls` | `list` / `ls` |
 | 添加主机 | `add <别名>` | `add <别名>` |
 | 挂载远程目录 | `mount <别名>` / `m` | `mount <别名>` / `m` |
 | 卸载 | `umount <别名>` / `u` | `umount <别名>` / `u` |
-| 启动 AI 工具 | `claude <别名> [-y]` / `c` | `codex <别名>` / `c` |
+| 启动 AI 工具 | `claude <别名> [-y]` / `c`（未挂载自动挂载） | `codex <别名>` / `c` |
+| 远程 shell | `ssh <别名>` | — |
 | 查看状态 | `status [别名]` / `st` | `status [别名]` / `st` |
 | 生成指令文件 | `gen-claude-md <别名>` | `gen-agents <别名>` |
 | 删除主机配置 | `remove <别名>` / `rm` | `remove <别名>` / `rm` |

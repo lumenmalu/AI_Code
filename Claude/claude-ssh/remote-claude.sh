@@ -37,12 +37,34 @@ check_sshfs() {
     fi
 }
 
+check_claude() {
+    if ! command -v claude &>/dev/null; then
+        msg_err "claude 未安装或不在 PATH 中"
+        echo "  请先安装 Claude Code: https://docs.anthropic.com/en/docs/claude-code"
+        exit 1
+    fi
+}
+
 ensure_conf_dir() { mkdir -p "$CONF_DIR"; }
+
+require_alias() {
+    local alias="${1:-}"
+    local cmd="${2:-命令}"
+    if [[ -z "$alias" ]]; then
+        msg_err "${cmd} 需要主机别名"
+        echo "  用法: $0 ${cmd} <别名>"
+        local avail
+        avail="$(list_host_aliases)"
+        [[ -n "$avail" ]] && echo "  可用主机: $avail"
+        exit 1
+    fi
+}
 
 # 检查 ~/.ssh/config 中是否存在某个 Host 别名
 has_ssh_host() {
     local host="$1"
     [[ -z "$host" ]] && return 1
+    [[ -f "$HOME/.ssh/config" ]] || return 1
     grep -qE "^Host[[:space:]]+${host}([[:space:]]|$)" "$HOME/.ssh/config" 2>/dev/null
 }
 
@@ -72,7 +94,7 @@ load_host_config() {
 }
 
 # 解析实际使用的 SSH 别名与挂载目标
-# 优先级: SSH_ALIAS(复用已有别名) > claude_<alias>(本工具生成) > user@host(需密码)
+# 优先级: SSH_ALIAS > 同名 Host 别名 > claude_<alias> > user@host(需密码)
 # 设置全局变量: USE_ALIAS(可能为空), SSH_TARGET, NEED_PASSWORD(0/1)
 resolve_ssh_target() {
     local alias="$1"
@@ -81,6 +103,9 @@ resolve_ssh_target() {
     if [[ -n "${SSH_ALIAS:-}" ]] && has_ssh_host "$SSH_ALIAS"; then
         USE_ALIAS="$SSH_ALIAS"
         SSH_TARGET="${SSH_ALIAS}:${REMOTE_DIR}"
+    elif has_ssh_host "$alias"; then
+        USE_ALIAS="$alias"
+        SSH_TARGET="${alias}:${REMOTE_DIR}"
     elif has_ssh_host "claude_${alias}"; then
         USE_ALIAS="claude_${alias}"
         SSH_TARGET="claude_${alias}:${REMOTE_DIR}"
@@ -89,6 +114,42 @@ resolve_ssh_target() {
         SSH_TARGET="${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
         NEED_PASSWORD=1
     fi
+}
+
+# 返回用于 ssh 命令的目标(别名或 user@host)
+ssh_connect_target() {
+    if [[ -n "${USE_ALIAS:-}" ]]; then
+        echo "$USE_ALIAS"
+    else
+        echo "${REMOTE_USER}@${REMOTE_HOST}"
+    fi
+}
+
+# 带端口的 ssh 基础参数
+ssh_base_args() {
+    local args=()
+    if [[ -z "${USE_ALIAS:-}" && "${SSH_PORT:-22}" != "22" ]]; then
+        args+=(-p "$SSH_PORT")
+    fi
+    args+=(-o BatchMode=yes -o ConnectTimeout=8)
+    printf '%s\n' "${args[@]}"
+}
+
+# 探测 SSH 是否可用,以及远程目录是否存在
+# 返回: 0=通, 1=不通; 输出信息到 stderr/stdout
+probe_ssh() {
+    local target
+    target="$(ssh_connect_target)"
+    local -a args=()
+    mapfile -t args < <(ssh_base_args)
+    if ! ssh "${args[@]}" "$target" "true" 2>/dev/null; then
+        return 1
+    fi
+    if ! ssh "${args[@]}" "$target" "test -d '${REMOTE_DIR}'" 2>/dev/null; then
+        msg_warn "SSH 通,但远程目录不存在: ${REMOTE_DIR}"
+        return 2
+    fi
+    return 0
 }
 
 list_host_aliases() {
@@ -126,7 +187,7 @@ cmd_list() {
             status_icon="${RED}未挂载${NC}"
         fi
         local ssh_info="${SSH_ALIAS:-${REMOTE_USER:-?}@${REMOTE_HOST:-?}}"
-        printf "  ${CYAN}%-14s${NC}  %s:%s  [%b]\n" \
+        printf "  ${CYAN}%-16s${NC}  %s:%s  [%b]\n" \
             "$alias" "$ssh_info" "${REMOTE_DIR:-?}" "$status_icon"
     done
     if [[ $found -eq 0 ]]; then
@@ -174,8 +235,15 @@ cmd_add() {
     echo ""
     echo "复用已有 SSH 别名(可选):"
     echo "  若该机器已用 codex-ssh 或其他方式配过免密,填写其 SSH 别名可直接复用(免重新配密钥)。"
-    echo "  例: ~/.ssh/config 里的 Nvidia-105-wlan 。留空则本工具会单独生成 claude_${alias} 别名。"
-    read -rp "复用的 SSH 别名(留空跳过): " ssh_alias
+    echo "  例: ~/.ssh/config 里的 linux-127-100 / Nvidia-105-wlan 。留空则本工具会单独生成 claude_${alias} 别名。"
+    # 若 ~/.ssh/config 已有同名 Host,默认建议复用
+    local default_alias=""
+    if has_ssh_host "$alias"; then
+        default_alias="$alias"
+        echo "  检测到 ~/.ssh/config 已有 Host ${alias},建议直接复用。"
+    fi
+    read -rp "复用的 SSH 别名[${default_alias:-留空跳过}]: " ssh_alias
+    ssh_alias="${ssh_alias:-$default_alias}"
 
     echo ""
     echo "启动 Claude 时的权限模式:"
@@ -214,11 +282,14 @@ EOF
         fi
     fi
     echo ""
-    echo "下一步:"
-    echo "  挂载:   ./remote-claude.sh mount ${alias}"
+    echo "下一步(推荐一键):"
+    echo "  ./remote-claude.sh open ${alias}"
+    echo ""
+    echo "或分步:"
+    echo "  挂载:     ./remote-claude.sh mount ${alias}"
     echo "  生成说明: ./remote-claude.sh gen-claude-md ${alias}"
-    echo "  启动:   ./remote-claude.sh claude ${alias}"
-    echo "  状态:   ./remote-claude.sh status ${alias}"
+    echo "  启动:     ./remote-claude.sh claude ${alias}"
+    echo "  检查:     ./remote-claude.sh check ${alias}"
 }
 
 # setup-ssh - 为指定主机配置 SSH 密钥认证
@@ -290,17 +361,34 @@ EOF
 # mount - 挂载指定主机
 cmd_mount() {
     local alias="$1"
+    local quiet="${2:-}"
     load_host_config "$alias" || exit 1
     check_sshfs
     mkdir -p "$LOCAL_MOUNT"
     if is_mounted "$LOCAL_MOUNT"; then
-        msg_info "${alias} 已挂载在 $LOCAL_MOUNT"
+        [[ "$quiet" != "quiet" ]] && msg_info "${alias} 已挂载在 $LOCAL_MOUNT"
         return 0
     fi
 
     resolve_ssh_target "$alias"
-    msg_info "正在挂载 -> $LOCAL_MOUNT"
-    msg_info "SSH 目标: $SSH_TARGET"
+
+    # 挂载前先探测连通性,失败时给出清晰原因
+    local probe_rc=0
+    probe_ssh || probe_rc=$?
+    if [[ $probe_rc -eq 1 ]]; then
+        msg_err "无法 SSH 连接到 $(ssh_connect_target)"
+        echo "  1. 确认远程开机且网络可达: ping ${REMOTE_HOST}"
+        echo "  2. 测试: ssh $(ssh_connect_target)"
+        echo "  3. 免密: ./remote-claude.sh setup-ssh ${alias}"
+        exit 1
+    elif [[ $probe_rc -eq 2 ]]; then
+        msg_err "远程目录不存在: ${REMOTE_DIR}"
+        echo "  请先在远程创建该目录,或修改 ${CONF_DIR}/${alias}.conf 中的 REMOTE_DIR"
+        exit 1
+    fi
+
+    [[ "$quiet" != "quiet" ]] && msg_info "正在挂载 -> $LOCAL_MOUNT"
+    [[ "$quiet" != "quiet" ]] && msg_info "SSH 目标: $SSH_TARGET"
 
     local mount_opts=(
         -o reconnect
@@ -311,15 +399,18 @@ cmd_mount() {
         -o kernel_cache
         -o compression=yes
         -o noatime
+        -o idmap=user
     )
     if [[ "$NEED_PASSWORD" -eq 1 ]]; then
         [[ "$SSH_PORT" != "22" ]] && mount_opts+=(-o "ssh_command=ssh -p ${SSH_PORT}")
         echo "  (未检测到 SSH 免密别名,可能需要输入密码;建议运行: ./remote-claude.sh setup-ssh ${alias})"
     else
-        msg_info "使用 SSH 别名 '${USE_ALIAS}' 免密连接"
+        [[ "$quiet" != "quiet" ]] && msg_info "使用 SSH 别名 '${USE_ALIAS}' 免密连接"
     fi
 
-    sshfs "$SSH_TARGET" "$LOCAL_MOUNT" "${mount_opts[@]}" 2>&1 | sed 's/^/  /' || true
+    if ! sshfs "$SSH_TARGET" "$LOCAL_MOUNT" "${mount_opts[@]}" 2>&1 | sed 's/^/  /'; then
+        :
+    fi
 
     if is_mounted "$LOCAL_MOUNT"; then
         echo ""
@@ -327,16 +418,19 @@ cmd_mount() {
         echo "  远程: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
         echo "  本地: $LOCAL_MOUNT"
         echo "  SSH 别名: ${USE_ALIAS:-（无,使用密码）}"
-        echo ""
-        echo "  生成远程命令说明: ./remote-claude.sh gen-claude-md ${alias}"
-        echo "  启动 Claude:       ./remote-claude.sh claude ${alias}"
+        if [[ "$quiet" != "quiet" ]]; then
+            echo ""
+            echo "  一键启动: ./remote-claude.sh open ${alias}"
+            echo "  或分步:   ./remote-claude.sh gen-claude-md ${alias} && ./remote-claude.sh claude ${alias}"
+        fi
     else
         msg_err "挂载失败,请检查:"
-        echo "  1. 远程电脑是否开机且 SSH 服务正常(当前可能不在线)"
+        echo "  1. 远程电脑是否开机且 SSH 服务正常"
         echo "  2. 用户名、IP、端口是否正确"
         echo "  3. 远程目录 ${REMOTE_DIR} 是否存在"
         echo "  4. 是否已设置免密(./remote-claude.sh setup-ssh ${alias})"
-        echo "  5. 测试连接: ssh ${USE_ALIAS:-${REMOTE_USER}@${REMOTE_HOST}} "
+        echo "  5. 测试连接: ssh $(ssh_connect_target)"
+        echo "  6. 诊断: ./remote-claude.sh check ${alias}"
         exit 1
     fi
 }
@@ -354,27 +448,146 @@ cmd_umount() {
     msg_ok "已卸载 ${alias}"
 }
 
-# claude - 在挂载目录启动 Claude Code
+# 确保已挂载;未挂载则自动挂载
+ensure_mounted() {
+    local alias="$1"
+    load_host_config "$alias" || return 1
+    if is_mounted "$LOCAL_MOUNT"; then
+        return 0
+    fi
+    msg_info "${alias} 未挂载,自动挂载中..."
+    cmd_mount "$alias" quiet
+}
+
+# 确保 CLAUDE.local.md 存在(缺失则静默生成)
+ensure_claude_local_md() {
+    local alias="$1"
+    load_host_config "$alias" || return 1
+    if [[ -f "${LOCAL_MOUNT}/CLAUDE.local.md" ]] && \
+       grep -qF "<!-- >>> remote-claude-ssh >>>" "${LOCAL_MOUNT}/CLAUDE.local.md" 2>/dev/null; then
+        return 0
+    fi
+    msg_info "未检测到远程开发说明,自动生成 CLAUDE.local.md ..."
+    cmd_gen_claude_md "$alias" quiet
+}
+
+# claude - 在挂载目录启动 Claude Code(未挂载则自动挂载)
 cmd_claude() {
     local alias="$1"
     local skip="${2:-}"
+    check_claude
+    ensure_mounted "$alias" || exit 1
     load_host_config "$alias" || exit 1
-    if ! is_mounted "$LOCAL_MOUNT"; then
-        msg_err "${alias} 未挂载,先运行: ./remote-claude.sh mount ${alias}"
-        exit 1
-    fi
+    ensure_claude_local_md "$alias" || true
+
     local skip_perm="$SKIP_PERMISSIONS"
     [[ "$skip" == "-y" || "$skip" == "--skip-permissions" ]] && skip_perm="yes"
 
+    resolve_ssh_target "$alias"
     echo -e "${BOLD}在 $LOCAL_MOUNT 启动 Claude Code${NC}"
-    [[ -f "${LOCAL_MOUNT}/CLAUDE.md" ]] || msg_warn "挂载点未发现 CLAUDE.md,建议先生成: ./remote-claude.sh gen-claude-md ${alias}"
+    echo "  远程: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
+    echo "  SSH:  $(ssh_connect_target)"
 
     cd "$LOCAL_MOUNT"
     if [[ "$skip_perm" == "yes" ]]; then
         msg_warn "启用 --dangerously-skip-permissions,Claude 将不再询问命令执行权限"
-        claude --dangerously-skip-permissions
+        exec claude --dangerously-skip-permissions
     else
-        claude
+        exec claude
+    fi
+}
+
+# open - 一键: 挂载 + 生成说明 + 启动 Claude
+cmd_open() {
+    local alias="$1"
+    local skip="${2:-}"
+    require_alias "$alias" "open"
+    check_claude
+    cmd_mount "$alias" quiet
+    ensure_claude_local_md "$alias"
+    cmd_claude "$alias" "$skip"
+}
+
+# ssh - 进入远程项目目录的交互 shell
+cmd_ssh() {
+    local alias="$1"
+    require_alias "$alias" "ssh"
+    load_host_config "$alias" || exit 1
+    resolve_ssh_target "$alias"
+    local target
+    target="$(ssh_connect_target)"
+    msg_info "进入远程: ${target}:${REMOTE_DIR}"
+    local -a extra=()
+    if [[ -z "${USE_ALIAS:-}" && "${SSH_PORT:-22}" != "22" ]]; then
+        extra+=(-p "$SSH_PORT")
+    fi
+    exec ssh "${extra[@]}" -t "$target" "cd '${REMOTE_DIR}' && exec \$SHELL -l"
+}
+
+# check/doctor - 诊断连通性、目录、挂载、指令文件
+cmd_check() {
+    local alias="${1:-}"
+    ensure_conf_dir
+    if [[ -z "$alias" ]]; then
+        local a
+        for a in $(list_host_aliases); do
+            cmd_check "$a"
+            echo ""
+        done
+        return 0
+    fi
+
+    load_host_config "$alias" || exit 1
+    resolve_ssh_target "$alias"
+    local target
+    target="$(ssh_connect_target)"
+
+    echo -e "${BOLD}=== 诊断: ${alias} ===${NC}"
+    echo "  配置: ${CONF_DIR}/${alias}.conf"
+    echo "  远程: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR} (端口 ${SSH_PORT})"
+    echo "  本地: $LOCAL_MOUNT"
+    echo "  SSH 别名: ${USE_ALIAS:-（无,将使用密码）}"
+    echo "  跳过权限: ${SKIP_PERMISSIONS}"
+    echo ""
+
+    # 1. sshfs
+    if command -v sshfs &>/dev/null; then
+        msg_ok "sshfs: $(sshfs --version 2>&1 | head -1)"
+    else
+        msg_err "sshfs: 未安装"
+    fi
+
+    # 2. claude
+    if command -v claude &>/dev/null; then
+        msg_ok "claude: $(command -v claude)"
+    else
+        msg_warn "claude: 未安装或不在 PATH"
+    fi
+
+    # 3. SSH 连通
+    local probe_rc=0
+    set +e
+    probe_ssh
+    probe_rc=$?
+    set -e
+    case $probe_rc in
+        0) msg_ok "SSH: ${target} 可达,远程目录存在" ;;
+        1) msg_err "SSH: 无法连接 ${target}" ;;
+        2) msg_err "SSH: 已连接,但目录不存在 ${REMOTE_DIR}" ;;
+    esac
+
+    # 4. 挂载
+    if is_mounted "$LOCAL_MOUNT"; then
+        msg_ok "挂载: 已挂载 -> $LOCAL_MOUNT"
+        if [[ -f "${LOCAL_MOUNT}/CLAUDE.local.md" ]]; then
+            msg_ok "指令文件: CLAUDE.local.md 存在"
+        else
+            msg_warn "指令文件: 缺少 CLAUDE.local.md (运行 gen-claude-md 或 open)"
+        fi
+        echo "  挂载点内容(前 15 项):"
+        ls "$LOCAL_MOUNT" 2>/dev/null | head -15 | sed 's/^/    /' || true
+    else
+        msg_warn "挂载: 未挂载"
     fi
 }
 
@@ -435,13 +648,15 @@ update_marked_section() {
 # gen-claude-md - 生成远程开发说明(写入 CLAUDE.local.md,绝不覆盖项目 CLAUDE.md)
 cmd_gen_claude_md() {
     local alias="$1"
+    local quiet="${2:-}"
     load_host_config "$alias" || exit 1
     if ! is_mounted "$LOCAL_MOUNT"; then
         msg_err "${alias} 未挂载,请先挂载: ./remote-claude.sh mount ${alias}"
         exit 1
     fi
     resolve_ssh_target "$alias"
-    local ssh_name="${USE_ALIAS:-${REMOTE_USER}@${REMOTE_HOST}}"
+    local ssh_name
+    ssh_name="$(ssh_connect_target)"
 
     if [[ ! -f "$CLAUDE_TEMPLATE" ]]; then
         msg_err "模板文件不存在: $CLAUDE_TEMPLATE"
@@ -469,19 +684,27 @@ cmd_gen_claude_md() {
     rm -f "$rendered"
 
     msg_ok "已更新: $target"
-    echo "  -> 标记段方式,绝不覆盖你的 CLAUDE.md(含 /init 生成的项目规则)"
-    echo "  -> Claude Code 自动加载 CLAUDE.local.md(项目本地,通常不进 git)"
-    echo "  -> 重复运行只更新标记段,安全幂等"
-    echo "  -> SSH 别名: ${ssh_name}"
+    if [[ "$quiet" != "quiet" ]]; then
+        echo "  -> 标记段方式,绝不覆盖你的 CLAUDE.md(含 /init 生成的项目规则)"
+        echo "  -> Claude Code 自动加载 CLAUDE.local.md(项目本地,通常不进 git)"
+        echo "  -> 重复运行只更新标记段,安全幂等"
+        echo "  -> SSH 别名: ${ssh_name}"
+    else
+        echo "  -> SSH 别名: ${ssh_name}"
+    fi
 
     # 检测旧版(覆盖式)生成的 CLAUDE.md,提示清理以免与项目规则混淆
     local old="${LOCAL_MOUNT}/CLAUDE.md"
     if [[ -f "$old" ]] && grep -qF "SSHFS 远程挂载环境" "$old" 2>/dev/null; then
-        msg_warn "检测到 ${old} 是旧版覆盖式生成的远程开发说明"
-        read -rp "  是否删除它以避免与项目规则混淆? (y/N): " del
-        if [[ "$del" =~ ^[Yy]$ ]]; then
-            rm -f "$old"
-            msg_ok "已删除旧 ${old}"
+        if [[ "$quiet" == "quiet" ]] || [[ ! -t 0 ]]; then
+            msg_warn "检测到旧版覆盖式 CLAUDE.md,建议手动确认后删除: $old"
+        else
+            msg_warn "检测到 ${old} 是旧版覆盖式生成的远程开发说明"
+            read -rp "  是否删除它以避免与项目规则混淆? (y/N): " del
+            if [[ "$del" =~ ^[Yy]$ ]]; then
+                rm -f "$old"
+                msg_ok "已删除旧 ${old}"
+            fi
         fi
     fi
 }
@@ -499,6 +722,11 @@ cmd_remove() {
     if [[ "$confirm" != "$alias" ]]; then
         msg_info "已取消"
         return 0
+    fi
+    # 若已挂载先卸载
+    if load_host_config "$alias" 2>/dev/null && is_mounted "$LOCAL_MOUNT"; then
+        msg_info "检测到已挂载,先卸载..."
+        fusermount -u "$LOCAL_MOUNT" 2>/dev/null || fusermount -uz "$LOCAL_MOUNT" || true
     fi
     rm -f "$conf"
     msg_ok "已删除 ${alias}"
@@ -537,31 +765,39 @@ cmd_help() {
 
 用法: $0 <命令> [参数]
 
+常用:
+  open <别名> [-y]        一键: 挂载 + 生成 CLAUDE.local.md + 启动 Claude
+  check [别名]            诊断 SSH/目录/挂载/指令文件(不指定则全部)
+  list                    列出所有已配置主机
+
 命令:
   list                    列出所有已配置主机
   add <别名>              交互式添加新主机
   mount <别名>            挂载指定主机的远程目录
   umount <别名>           卸载指定主机
-  claude <别名> [-y]      在挂载目录启动 Claude Code(-y 跳过权限询问)
+  open <别名> [-y]        一键挂载并启动 Claude(-y 跳过权限询问)
+  claude <别名> [-y]      启动 Claude(未挂载则自动挂载;-y 跳过权限)
+  ssh <别名>              进入远程项目目录的交互 shell
   status [别名]           查看状态(不指定则查看全部)
-  gen-claude-md <别名>    为挂载目录生成 CLAUDE.md(远程命令执行说明)
+  check [别名]            诊断连通性与配置
+  gen-claude-md <别名>    生成 CLAUDE.local.md(远程命令执行说明,不覆盖 CLAUDE.md)
   remove <别名>           删除主机配置
   setup-ssh <别名>        设置 SSH 密钥免密登录
   mount-all               挂载所有主机
   umount-all              卸载所有主机
   help                    显示本帮助
 
-缩写: list=ls, mount=m, umount=u, claude=c, status=st, remove=rm
+缩写: list=ls, mount=m, umount=u, open=o, claude=c, status=st, check=ck, remove=rm
 
 配置文件目录: ${CONF_DIR}
 每个主机一个 .conf 文件,文件名即主机别名。
 
 示例:
-  $0 add robot1                    # 添加主机 robot1
-  $0 mount robot1                  # 挂载 robot1
-  $0 gen-claude-md robot1          # 生成 CLAUDE.md
-  $0 claude robot1                 # 编辑 robot1 的代码
-  $0 claude robot1 -y              # 同上,但跳过权限询问
+  $0 open linux-127-100            # 一键编辑 192.168.127.100 上的项目
+  $0 open linux-127-100 -y         # 同上,跳过权限询问
+  $0 check linux-127-100           # 诊断该主机
+  $0 mount linux-127-100           # 仅挂载
+  $0 ssh linux-127-100             # 远程进入项目目录
   $0 status                        # 查看所有主机状态
 EOF
 }
@@ -570,13 +806,40 @@ EOF
 case "${1:-}" in
     list|ls)              cmd_list ;;
     add)                  cmd_add "${2:-}" ;;
-    mount|m)              cmd_mount "${2:-}" ;;
-    umount|u)             cmd_umount "${2:-}" ;;
-    claude|c)             cmd_claude "${2:-}" "${3:-}" ;;
+    mount|m)
+        require_alias "${2:-}" "mount"
+        cmd_mount "${2}"
+        ;;
+    umount|u)
+        require_alias "${2:-}" "umount"
+        cmd_umount "${2}"
+        ;;
+    open|o)
+        require_alias "${2:-}" "open"
+        cmd_open "${2}" "${3:-}"
+        ;;
+    claude|c)
+        require_alias "${2:-}" "claude"
+        cmd_claude "${2}" "${3:-}"
+        ;;
+    ssh)
+        require_alias "${2:-}" "ssh"
+        cmd_ssh "${2}"
+        ;;
     status|st)            cmd_status "${2:-}" ;;
-    gen-claude-md)        cmd_gen_claude_md "${2:-}" ;;
-    remove|rm)            cmd_remove "${2:-}" ;;
-    setup-ssh)            setup_ssh_key "${2:-}" ;;
+    check|ck|doctor)      cmd_check "${2:-}" ;;
+    gen-claude-md)
+        require_alias "${2:-}" "gen-claude-md"
+        cmd_gen_claude_md "${2}"
+        ;;
+    remove|rm)
+        require_alias "${2:-}" "remove"
+        cmd_remove "${2}"
+        ;;
+    setup-ssh)
+        require_alias "${2:-}" "setup-ssh"
+        setup_ssh_key "${2}"
+        ;;
     mount-all)            cmd_mount_all ;;
     umount-all)           cmd_umount_all ;;
     help|--help|-h|"")    cmd_help ;;

@@ -12,9 +12,9 @@
 ┌──────────────────────────────────────────────────┐
 │  remote-claude.sh (多主机管理器)                  │
 │                                                   │
-│  hosts.d/nvidia8_180.conf ─> SSHFS ─> Nvidia (8.180) │
-│  hosts.d/robot31_105.conf ─> SSHFS ─> 机器人 (31.105) │
-│  hosts.d/gpu-box.conf ────> SSHFS ─> GPU 服务器    │
+│  hosts.d/linux-127-100.conf ─> SSHFS ─> linux (127.100) │
+│  hosts.d/nvidia8_180.conf ──> SSHFS ─> Nvidia (8.180)   │
+│  hosts.d/robot31_105.conf ──> SSHFS ─> 机器人 (31.105)  │
 │                                                   │
 │  Claude Code ─> 本地挂载点 ─> 编辑远程文件         │
 │             └─> ssh 别名   ─> 执行远程命令          │
@@ -35,6 +35,7 @@ claude-ssh/
 ├── README.md               # 本文档
 └── hosts.d/                # 主机配置目录
     ├── README.md           # 配置说明
+    ├── linux-127-100.conf  # 192.168.127.100(复用别名 linux-127-100)
     ├── nvidia8_180.conf    # 10.17.8.180(复用别名 Nvidia-105-wlan)
     └── ...                 # 每台主机一个 .conf 文件
 ```
@@ -57,7 +58,7 @@ ls /dev/fuse
 claude --version            # Claude Code 已安装
 ```
 
-远程电脑只需要：开启 SSH 服务（`sudo apt install openssh-server && systemctl enable --now ssh`）。
+远程电脑只需要：开启 SSH 服务（sudo apt install openssh-server && sudo systemctl enable --now ssh）。
 
 ## 快速开始
 
@@ -66,7 +67,7 @@ claude --version            # Claude Code 已安装
 交互式添加（推荐）：
 
 ```bash
-cd ~/Documents/AI_Code/Claude/claude-ssh
+cd /path/to/AI_Code/Claude/claude-ssh
 ./remote-claude.sh add robot31_105
 ```
 
@@ -105,41 +106,51 @@ cp hosts.d/nvidia8_180.conf hosts.d/robot2.conf
 
 ### 第三步: 日常使用
 
+推荐一键（自动挂载 + 生成 `CLAUDE.local.md` + 启动）：
+
 ```bash
-cd ~/Documents/AI_Code/Claude/claude-ssh
-./remote-claude.sh mount nvidia8_180            # 挂载远程目录
-./remote-claude.sh gen-claude-md nvidia8_180    # 生成 CLAUDE.local.md(让 Claude 知道如何远程执行命令)
-./remote-claude.sh claude nvidia8_180           # 启动 Claude Code 编辑远程代码
-./remote-claude.sh claude nvidia8_180 -y        # 同上,但跳过权限询问(更流畅)
-./remote-claude.sh status                      # 查看所有主机状态
-./remote-claude.sh umount nvidia8_180           # 用完后卸载
+cd /path/to/AI_Code/Claude/claude-ssh
+./remote-claude.sh open linux-127-100           # 编辑 192.168.127.100 上的 atom_robot_test
+./remote-claude.sh open linux-127-100 -y        # 同上,跳过权限询问(更流畅)
+./remote-claude.sh check linux-127-100          # 诊断 SSH/目录/挂载
+./remote-claude.sh umount linux-127-100         # 用完后卸载
+```
+
+分步使用：
+
+```bash
+./remote-claude.sh mount linux-127-100          # 挂载远程目录
+./remote-claude.sh gen-claude-md linux-127-100  # 生成 CLAUDE.local.md
+./remote-claude.sh claude linux-127-100         # 启动(未挂载会自动挂载)
+./remote-claude.sh ssh linux-127-100            # 进入远程项目目录 shell
+./remote-claude.sh status                       # 查看所有主机状态
 ```
 
 ```bash
 ./remote-claude.sh add robot31_105             # 交互式添加
 ./remote-claude.sh setup-ssh robot31_105       # 输入一次该机器的远程密码(配免密)
-./remote-claude.sh mount robot31_105 && ./remote-claude.sh gen-claude-md robot31_105
-./remote-claude.sh claude robot31_105
+./remote-claude.sh open robot31_105            # 一键启动
 
 # robot31_105 双工具使用(挂载一次,两个指令文件,分别启动)
 ./remote-claude.sh mount robot31_105
-./remote-claude.sh gen-claude-md robot31_105   # CLAUDE.md
+./remote-claude.sh gen-claude-md robot31_105   # CLAUDE.local.md
 ./remote-codex.sh  gen-agents     robot31_105   # AGENTS.md
 ./remote-claude.sh claude robot31_105           # 终端 A
 ./remote-codex.sh  codex  robot31_105           # 终端 B
 ```
 
-
-
 ## 命令速查
 
 | 命令 | 缩写 | 说明 |
 |------|------|------|
+| `open <别名> [-y]` | `o` | **一键**：挂载 + 生成说明 + 启动 Claude |
+| `check [别名]` | `ck` | 诊断 SSH / 远程目录 / 挂载 / 指令文件 |
 | `list` | `ls` | 列出所有主机 |
 | `add <别名>` | - | 交互式添加主机 |
 | `mount <别名>` | `m` | 挂载远程目录 |
 | `umount <别名>` | `u` | 卸载 |
-| `claude <别名> [-y]` | `c` | 启动 Claude Code（-y 跳过权限） |
+| `claude <别名> [-y]` | `c` | 启动 Claude（未挂载自动挂载；-y 跳过权限） |
+| `ssh <别名>` | - | 进入远程项目目录的交互 shell |
 | `status [别名]` | `st` | 查看状态 |
 | `gen-claude-md <别名>` | - | 生成 CLAUDE.local.md（不覆盖项目 CLAUDE.md） |
 | `remove <别名>` | `rm` | 删除主机配置 |
@@ -202,7 +213,7 @@ SKIP_PERMISSIONS="no"                 # 权限模式(可选,no=询问/yes=跳过
 
 ## 远程命令执行原理
 
-Claude Code 启动时会自动加载工作目录下的 `CLAUDE.md` 与 `CLAUDE.local.md`。`gen-claude-md` 把远程开发说明写入 **`CLAUDE.local.md`**（而非 `CLAUDE.md`），明确告诉 Claude：
+Claude Code 启动时会自动加载工作目录下的 `CLAUDE.md` 与 `CLAUDE.local.md`。`gen-claude-md` 把远程开发说明写入 `**CLAUDE.local.md**`（而非 `CLAUDE.md`），明确告诉 Claude：
 
 1. 文件操作直接在本地进行（通过 SSHFS 同步）
 2. 所有命令必须用 `ssh <别名> "cd <远程目录> && <命令>"` 包裹
@@ -287,7 +298,7 @@ ssh Nvidia-105-wlan "ls -d /home/nvidia/atom"
 
 ### Claude 执行命令时报错或卡住
 
-- 确认已运行 `gen-claude-md` 生成了 `CLAUDE.md`
+- 确认已运行 `gen-claude-md`（或 `open`）生成了 `CLAUDE.local.md`
 - 若权限询问频繁，用 `-y` 或设 `SKIP_PERMISSIONS="yes"`
 - 确认 SSH 免密可用：`ssh <别名> echo ok` 应无需密码即返回
 
