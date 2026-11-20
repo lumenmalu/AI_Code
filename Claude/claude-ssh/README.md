@@ -12,9 +12,8 @@
 ┌──────────────────────────────────────────────────┐
 │  remote-claude.sh (多主机管理器)                  │
 │                                                   │
-│  hosts.d/linux-127-100.conf ─> SSHFS ─> linux (127.100) │
-│  hosts.d/nvidia8_180.conf ──> SSHFS ─> Nvidia (8.180)   │
-│  hosts.d/robot31_105.conf ──> SSHFS ─> 机器人 (31.105)  │
+│  hosts.d/nvidia-18-11.conf ──> SSHFS ─> Nvidia (10.17.18.11)  │
+│  hosts.d/nvidia-57-100.conf ─> SSHFS ─> Nvidia (192.168.57.100) │
 │                                                   │
 │  Claude Code ─> 本地挂载点 ─> 编辑远程文件         │
 │             └─> ssh 别名   ─> 执行远程命令          │
@@ -35,8 +34,8 @@ claude-ssh/
 ├── README.md               # 本文档
 └── hosts.d/                # 主机配置目录
     ├── README.md           # 配置说明
-    ├── linux-127-100.conf  # 192.168.127.100(复用别名 linux-127-100)
-    ├── nvidia8_180.conf    # 10.17.8.180(复用别名 Nvidia-105-wlan)
+    ├── nvidia-18-11.conf   # 10.17.18.11(复用别名 nvidia-18-11)
+    ├── nvidia-57-100.conf  # 192.168.57.100(复用别名 nvidia-57-100)
     └── ...                 # 每台主机一个 .conf 文件
 ```
 
@@ -68,75 +67,66 @@ claude --version            # Claude Code 已安装
 
 ```bash
 cd /path/to/AI_Code/Claude/claude-ssh
-./remote-claude.sh add robot31_105
+./remote-claude.sh add robot2
 ```
 
-按提示输入：
+按提示输入用户名、IP、远程目录、本地挂载点。若 `~/.ssh/config` 已有别名，在「复用的 SSH 别名」里填上即可。
 
-```text
-SSH 用户名: pnd-humanoid
-IP 地址或域名: 192.168.31.105
-SSH 端口 [22]: (回车默认)
-远程项目目录(绝对路径): /home/pnd-humanoid/Documents/test/luchuang/test_lu
-本地挂载点 [~/remote/robot31_105]: (回车默认)
-复用的 SSH 别名(留空跳过): (若有 codex 配的别名可填,否则留空)
-权限模式选择 [1]: (回车默认询问模式)
-```
-
-也可以直接复制示例配置：
+也可以直接复制现有配置：
 
 ```bash
-cp hosts.d/nvidia8_180.conf hosts.d/robot2.conf
+cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
 # 编辑 robot2.conf 修改 IP/目录/挂载点/SSH 别名
 ```
 
 ### 第二步: 设置 SSH 免密登录(新机器需要)
 
 ```bash
-./remote-claude.sh setup-ssh robot31_105
+./remote-claude.sh setup-ssh robot2
 ```
 
 该命令会自动：
 
-1. 生成独立密钥 `~/.ssh/claude_robot31_105_key`
+1. 生成独立密钥 `~/.ssh/claude_robot2_key`
 2. 将公钥复制到远程（需要输入一次远程密码）
-3. 在 `~/.ssh/config` 中添加别名 `claude_robot31_105`
+3. 在 `~/.ssh/config` 中添加别名 `claude_robot2`
 
-> **复用已有免密（免配置）**：如果 `~/.ssh/config` 里已有该机器，只需在 conf 里设 `SSH_ALIAS`（如 `Nvidia-105-wlan`），即可跳过本步。本仓库自带的 `nvidia8_180.conf` 已这样配置，Claude 与 Codex 共用这一别名。
+> **复用已有免密（免配置）**：如果 `~/.ssh/config` 里已有该机器，只需在 conf 里设 `SSH_ALIAS`（如 `nvidia-18-11`），即可跳过本步。本仓库的 `nvidia-18-11.conf` 与 `nvidia-57-100.conf` 已这样配置，Claude 与 Codex 共用这些别名。
 
 ### 第三步: 日常使用
 
 推荐一键（自动挂载 + 生成 `CLAUDE.local.md` + 启动）：
 
 ```bash
-cd /path/to/AI_Code/Claude/claude-ssh
-./remote-claude.sh open linux-127-100           # 编辑 192.168.127.100 上的 atom_robot_test
-./remote-claude.sh open linux-127-100 -y        # 同上,跳过权限询问(更流畅)
-./remote-claude.sh check linux-127-100          # 诊断 SSH/目录/挂载
-./remote-claude.sh umount linux-127-100         # 用完后卸载
+cd /home/luchuang/lumenma_code/AI_Code/Claude/claude-ssh
+./remote-claude.sh open nvidia-18-11            # 编辑 10.17.18.11 上的 atom_robot_test
+./remote-claude.sh open nvidia-18-11 -y         # 同上,跳过权限询问(更流畅)
+./remote-claude.sh check nvidia-18-11           # 诊断 SSH/目录/挂载
+./remote-claude.sh umount nvidia-18-11          # 用完后卸载
+
+./remote-claude.sh open nvidia-57-100           # 编辑 192.168.57.100 上的 atom_robot_test
+./remote-claude.sh open nvidia-57-100 -y        # 同上,跳过权限询问(更流畅)
+./remote-claude.sh check nvidia-57-100          # 诊断 SSH/目录/挂载
+./remote-claude.sh umount nvidia-57-100         # 用完后卸载
 ```
 
 分步使用：
 
 ```bash
-./remote-claude.sh mount linux-127-100          # 挂载远程目录
-./remote-claude.sh gen-claude-md linux-127-100  # 生成 CLAUDE.local.md
-./remote-claude.sh claude linux-127-100         # 启动(未挂载会自动挂载)
-./remote-claude.sh ssh linux-127-100            # 进入远程项目目录 shell
+./remote-claude.sh mount nvidia-18-11           # 挂载远程目录
+./remote-claude.sh gen-claude-md nvidia-18-11   # 生成 CLAUDE.local.md
+./remote-claude.sh claude nvidia-18-11          # 启动(未挂载会自动挂载)
+./remote-claude.sh ssh nvidia-18-11             # 进入远程项目目录 shell
 ./remote-claude.sh status                       # 查看所有主机状态
 ```
 
 ```bash
-./remote-claude.sh add robot31_105             # 交互式添加
-./remote-claude.sh setup-ssh robot31_105       # 输入一次该机器的远程密码(配免密)
-./remote-claude.sh open robot31_105            # 一键启动
-
-# robot31_105 双工具使用(挂载一次,两个指令文件,分别启动)
-./remote-claude.sh mount robot31_105
-./remote-claude.sh gen-claude-md robot31_105   # CLAUDE.local.md
-./remote-codex.sh  gen-agents     robot31_105   # AGENTS.md
-./remote-claude.sh claude robot31_105           # 终端 A
-./remote-codex.sh  codex  robot31_105           # 终端 B
+# 双工具使用(挂载一次,两个指令文件,分别启动)
+./remote-claude.sh mount nvidia-18-11
+./remote-claude.sh gen-claude-md nvidia-18-11   # CLAUDE.local.md
+./remote-codex.sh  gen-agents     nvidia-18-11  # AGENTS.md
+./remote-claude.sh claude nvidia-18-11          # 终端 A
+./remote-codex.sh  codex  nvidia-18-11          # 终端 B
 ```
 
 ## 命令速查
@@ -161,14 +151,9 @@ cd /path/to/AI_Code/Claude/claude-ssh
 
 ## 多主机典型场景
 
-三台远程电脑，三个不同项目目录：
+两台已配置的 Nvidia，同一远程目录 `atom_robot_test`：
 
 ```bash
-# 添加三台主机
-./remote-claude.sh add robot1      # 10.17.8.180 主控
-./remote-claude.sh add robot2      # 192.168.31.95 从机
-./remote-claude.sh add gpu-box     # 192.168.1.50  GPU 服务器
-
 # 查看所有主机状态
 ./remote-claude.sh list
 
@@ -176,8 +161,8 @@ cd /path/to/AI_Code/Claude/claude-ssh
 ./remote-claude.sh mount-all
 
 # 分别编辑不同主机的代码
-./remote-claude.sh claude robot1
-./remote-claude.sh claude gpu-box
+./remote-claude.sh claude nvidia-18-11
+./remote-claude.sh claude nvidia-57-100
 
 # 用完后一次卸载
 ./remote-claude.sh umount-all
@@ -193,7 +178,7 @@ REMOTE_HOST="IP或域名"                # 远程地址(必填)
 SSH_PORT="22"                         # SSH 端口(可选,默认22)
 REMOTE_DIR="/远程/项目/路径"          # 远程项目目录(必填,绝对路径)
 LOCAL_MOUNT="$HOME/remote/别名" # 本地挂载点(必填,每台不同;与 codex-ssh 共享)
-SSH_ALIAS="Nvidia-105-wlan"          # 复用已有 SSH 别名(可选,留空则生成 claude_别名)
+SSH_ALIAS="nvidia-18-11"             # 复用已有 SSH 别名(可选,留空则生成 claude_别名)
 SKIP_PERMISSIONS="no"                 # 权限模式(可选,no=询问/yes=跳过)
 ```
 
@@ -201,7 +186,7 @@ SKIP_PERMISSIONS="no"                 # 权限模式(可选,no=询问/yes=跳过
 
 | 场景 | 配置 | 效果 |
 |------|------|------|
-| 复用已有免密 | `SSH_ALIAS="Nvidia-105-wlan"` | 直接用，无需 setup-ssh |
+| 复用已有免密 | `SSH_ALIAS="nvidia-18-11"` | 直接用，无需 setup-ssh |
 | 本工具独立免密 | `SSH_ALIAS=""` + `setup-ssh` | 生成 `claude_<别名>` 别名与密钥 |
 | 用密码登录 | `SSH_ALIAS=""`，不 setup-ssh | 挂载时输密码（不推荐，SSHFS 体验差） |
 
@@ -242,15 +227,15 @@ Claude Code 会自动合并加载两者。`gen-claude-md` 用**标记段**（`<!
 
 ```bash
 # 1. 挂载一次(用 claude 或 codex 任一即可,二者挂载点相同)
-./remote-claude.sh mount nvidia8_180
+./remote-claude.sh mount nvidia-18-11
 
 # 2. 生成两个指令文件(各自生成,共存于同一挂载点)
-./remote-claude.sh gen-claude-md nvidia8_180    # 生成 CLAUDE.local.md(给 Claude)
-./remote-codex.sh  gen-agents     nvidia8_180   # 生成 AGENTS.md(给 Codex)
+./remote-claude.sh gen-claude-md nvidia-18-11   # 生成 CLAUDE.local.md(给 Claude)
+./remote-codex.sh  gen-agents     nvidia-18-11  # 生成 AGENTS.md(给 Codex)
 
 # 3. 不同终端分别启动,可同时运行
-./remote-claude.sh claude nvidia8_180           # 终端 A: Claude Code
-./remote-codex.sh  codex  nvidia8_180           # 终端 B: Codex
+./remote-claude.sh claude nvidia-18-11          # 终端 A: Claude Code
+./remote-codex.sh  codex  nvidia-18-11          # 终端 B: Codex
 ```
 
 > ⚠️ **卸载需协调**：任一方 `umount` 后，两个工具都不可访问该目录，需重新 `mount`。
@@ -279,21 +264,21 @@ SSHFS 适合编辑代码，不适合大量文件操作。搜索文件建议用 `
 ### SSHFS 断连后无法操作
 
 ```bash
-./remote-claude.sh umount nvidia8_180   # 先强制卸载
-./remote-claude.sh mount nvidia8_180    # 重新挂载
+./remote-claude.sh umount nvidia-18-11  # 先强制卸载
+./remote-claude.sh mount nvidia-18-11   # 重新挂载
 ```
 
 ### 挂载失败排查
 
 ```bash
 # 1. 测试 SSH 连接(远程需在线)
-ssh Nvidia-105-wlan            # 或 ssh claude_<别名> / ssh 用户@IP
+ssh nvidia-18-11               # 或 ssh claude_<别名> / ssh 用户@IP
 
 # 2. 测试远程目录是否存在
-ssh Nvidia-105-wlan "ls -d /home/nvidia/atom"
+ssh nvidia-18-11 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
 
 # 3. 查看状态
-./remote-claude.sh status nvidia8_180
+./remote-claude.sh status nvidia-18-11
 ```
 
 ### Claude 执行命令时报错或卡住
