@@ -13,7 +13,7 @@
 方式二: 复制现有配置后手动修改
 
 ```bash
-cp nvidia-18-11.conf robot2.conf
+cp 10.17.18.33.conf robot2.conf
 # 编辑 robot2.conf,修改用户名、IP、目录、挂载点
 ```
 
@@ -26,7 +26,7 @@ cp nvidia-18-11.conf robot2.conf
 | `REMOTE_DIR`       | 是 | 远程项目目录(绝对路径) |
 | `LOCAL_MOUNT`      | 是 | 本地挂载点,每台主机应不同 |
 | `SSH_PORT`         | 否 | SSH 端口,默认 22 |
-| `SSH_ALIAS`        | 否 | 复用已有的 SSH 别名(如 nvidia-18-11),留空则本工具生成 claude_\<别名\> |
+| `SSH_ALIAS`        | 否 | 复用已有的 SSH 别名(如 10.17.18.33),留空则本工具生成 claude_\<别名\> |
 | `SKIP_PERMISSIONS` | 否 | `no`(默认,询问权限) 或 `yes`(跳过权限,用 --dangerously-skip-permissions) |
 
 ## 复用已有免密配置(推荐)
@@ -34,7 +34,7 @@ cp nvidia-18-11.conf robot2.conf
 如果某台机器已经在 `~/.ssh/config` 里配过免密，直接在 conf 里设：
 
 ```bash
-SSH_ALIAS="nvidia-18-11"   # 指向 ~/.ssh/config 中已有的别名
+SSH_ALIAS="10.17.18.33"   # 指向 ~/.ssh/config 中已有的别名
 ```
 
 Claude 与 Codex 填同一个别名即可共用，无需再运行 setup-ssh。
@@ -45,7 +45,7 @@ Claude 与 Codex 填同一个别名即可共用，无需再运行 setup-ssh。
 
 ```text
 hosts.d/
-├── nvidia-18-11.conf   # 10.17.18.11(复用别名 nvidia-18-11, atom_robot_test)
+├── 10.17.18.33.conf   # 无线 Nvidia，复用 Host 10.17.18.33，目录 atom_robot_test
 ├── nvidia-57-100.conf  # 192.168.57.100(复用别名 nvidia-57-100, atom_robot_test)
 ├── gpu-box.conf        # 192.168.1.50  GPU 训练服务器
 └── dev-server.conf     # dev.example.com 开发服务器
@@ -54,8 +54,8 @@ hosts.d/
 使用：
 
 ```bash
-./remote-claude.sh open nvidia-18-11      # 一键编辑 atom_robot_test
-./remote-claude.sh check nvidia-18-11     # 诊断连通性
+./remote-claude.sh open 10.17.18.33      # 一键编辑 atom_robot_test
+./remote-claude.sh check 10.17.18.33     # 诊断连通性
 ./remote-claude.sh open nvidia-57-100     # 一键编辑另一台 Nvidia 上的代码
 ./remote-claude.sh mount-all              # 一次挂载全部
 ./remote-claude.sh status                 # 查看全部状态

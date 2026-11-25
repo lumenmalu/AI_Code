@@ -12,7 +12,7 @@
 ┌──────────────────────────────────────────────────┐
 │  remote-claude.sh (多主机管理器)                  │
 │                                                   │
-│  hosts.d/nvidia-18-11.conf ──> SSHFS ─> Nvidia (10.17.18.11)  │
+│  hosts.d/10.17.18.33.conf ──> SSHFS ─> Nvidia (10.17.18.33)  │
 │  hosts.d/nvidia-57-100.conf ─> SSHFS ─> Nvidia (192.168.57.100) │
 │                                                   │
 │  Claude Code ─> 本地挂载点 ─> 编辑远程文件         │
@@ -34,7 +34,7 @@ claude-ssh/
 ├── README.md               # 本文档
 └── hosts.d/                # 主机配置目录
     ├── README.md           # 配置说明
-    ├── nvidia-18-11.conf   # 10.17.18.11(复用别名 nvidia-18-11)
+    ├── 10.17.18.33.conf   # 无线 Nvidia，复用 Host 10.17.18.33
     ├── nvidia-57-100.conf  # 192.168.57.100(复用别名 nvidia-57-100)
     └── ...                 # 每台主机一个 .conf 文件
 ```
@@ -75,7 +75,7 @@ cd /path/to/AI_Code/Claude/claude-ssh
 也可以直接复制现有配置：
 
 ```bash
-cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
+cp hosts.d/10.17.18.33.conf hosts.d/robot2.conf
 # 编辑 robot2.conf 修改 IP/目录/挂载点/SSH 别名
 ```
 
@@ -91,7 +91,7 @@ cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
 2. 将公钥复制到远程（需要输入一次远程密码）
 3. 在 `~/.ssh/config` 中添加别名 `claude_robot2`
 
-> **复用已有免密（免配置）**：如果 `~/.ssh/config` 里已有该机器，只需在 conf 里设 `SSH_ALIAS`（如 `nvidia-18-11`），即可跳过本步。本仓库的 `nvidia-18-11.conf` 与 `nvidia-57-100.conf` 已这样配置，Claude 与 Codex 共用这些别名。
+> **复用已有免密（免配置）**：如果 `~/.ssh/config` 里已有该机器，只需在 conf 里设 `SSH_ALIAS`（如 `10.17.18.33`），即可跳过本步。本仓库的 `10.17.18.33.conf` 与 `nvidia-57-100.conf` 已这样配置，Claude 与 Codex 共用这些别名。
 
 ### 第三步: 日常使用
 
@@ -99,10 +99,10 @@ cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
 
 ```bash
 cd /home/luchuang/lumenma_code/AI_Code/Claude/claude-ssh
-./remote-claude.sh open nvidia-18-11            # 编辑 10.17.18.11 上的 atom_robot_test
-./remote-claude.sh open nvidia-18-11 -y         # 同上,跳过权限询问(更流畅)
-./remote-claude.sh check nvidia-18-11           # 诊断 SSH/目录/挂载
-./remote-claude.sh umount nvidia-18-11          # 用完后卸载
+./remote-claude.sh open 10.17.18.33            # 编辑 10.17.18.33 上的 atom_robot_test
+./remote-claude.sh open 10.17.18.33 -y         # 同上,跳过权限询问(更流畅)
+./remote-claude.sh check 10.17.18.33           # 诊断 SSH/目录/挂载
+./remote-claude.sh umount 10.17.18.33          # 用完后卸载
 
 ./remote-claude.sh open nvidia-57-100           # 编辑 192.168.57.100 上的 atom_robot_test
 ./remote-claude.sh open nvidia-57-100 -y        # 同上,跳过权限询问(更流畅)
@@ -113,20 +113,20 @@ cd /home/luchuang/lumenma_code/AI_Code/Claude/claude-ssh
 分步使用：
 
 ```bash
-./remote-claude.sh mount nvidia-18-11           # 挂载远程目录
-./remote-claude.sh gen-claude-md nvidia-18-11   # 生成 CLAUDE.local.md
-./remote-claude.sh claude nvidia-18-11          # 启动(未挂载会自动挂载)
-./remote-claude.sh ssh nvidia-18-11             # 进入远程项目目录 shell
+./remote-claude.sh mount 10.17.18.33           # 挂载远程目录
+./remote-claude.sh gen-claude-md 10.17.18.33   # 生成 CLAUDE.local.md
+./remote-claude.sh claude 10.17.18.33          # 启动(未挂载会自动挂载)
+./remote-claude.sh ssh 10.17.18.33             # 进入远程项目目录 shell
 ./remote-claude.sh status                       # 查看所有主机状态
 ```
 
 ```bash
 # 双工具使用(挂载一次,两个指令文件,分别启动)
-./remote-claude.sh mount nvidia-18-11
-./remote-claude.sh gen-claude-md nvidia-18-11   # CLAUDE.local.md
-./remote-codex.sh  gen-agents     nvidia-18-11  # AGENTS.md
-./remote-claude.sh claude nvidia-18-11          # 终端 A
-./remote-codex.sh  codex  nvidia-18-11          # 终端 B
+./remote-claude.sh mount 10.17.18.33
+./remote-claude.sh gen-claude-md 10.17.18.33   # CLAUDE.local.md
+./remote-codex.sh  gen-agents     10.17.18.33  # AGENTS.md
+./remote-claude.sh claude 10.17.18.33          # 终端 A
+./remote-codex.sh  codex  10.17.18.33          # 终端 B
 ```
 
 ## 命令速查
@@ -161,7 +161,7 @@ cd /home/luchuang/lumenma_code/AI_Code/Claude/claude-ssh
 ./remote-claude.sh mount-all
 
 # 分别编辑不同主机的代码
-./remote-claude.sh claude nvidia-18-11
+./remote-claude.sh claude 10.17.18.33
 ./remote-claude.sh claude nvidia-57-100
 
 # 用完后一次卸载
@@ -178,7 +178,7 @@ REMOTE_HOST="IP或域名"                # 远程地址(必填)
 SSH_PORT="22"                         # SSH 端口(可选,默认22)
 REMOTE_DIR="/远程/项目/路径"          # 远程项目目录(必填,绝对路径)
 LOCAL_MOUNT="$HOME/remote/别名" # 本地挂载点(必填,每台不同;与 codex-ssh 共享)
-SSH_ALIAS="nvidia-18-11"             # 复用已有 SSH 别名(可选,留空则生成 claude_别名)
+SSH_ALIAS="10.17.18.33"             # 复用已有 SSH 别名(可选,留空则生成 claude_别名)
 SKIP_PERMISSIONS="no"                 # 权限模式(可选,no=询问/yes=跳过)
 ```
 
@@ -186,7 +186,7 @@ SKIP_PERMISSIONS="no"                 # 权限模式(可选,no=询问/yes=跳过
 
 | 场景 | 配置 | 效果 |
 |------|------|------|
-| 复用已有免密 | `SSH_ALIAS="nvidia-18-11"` | 直接用，无需 setup-ssh |
+| 复用已有免密 | `SSH_ALIAS="10.17.18.33"` | 直接用，无需 setup-ssh |
 | 本工具独立免密 | `SSH_ALIAS=""` + `setup-ssh` | 生成 `claude_<别名>` 别名与密钥 |
 | 用密码登录 | `SSH_ALIAS=""`，不 setup-ssh | 挂载时输密码（不推荐，SSHFS 体验差） |
 
@@ -227,15 +227,15 @@ Claude Code 会自动合并加载两者。`gen-claude-md` 用**标记段**（`<!
 
 ```bash
 # 1. 挂载一次(用 claude 或 codex 任一即可,二者挂载点相同)
-./remote-claude.sh mount nvidia-18-11
+./remote-claude.sh mount 10.17.18.33
 
 # 2. 生成两个指令文件(各自生成,共存于同一挂载点)
-./remote-claude.sh gen-claude-md nvidia-18-11   # 生成 CLAUDE.local.md(给 Claude)
-./remote-codex.sh  gen-agents     nvidia-18-11  # 生成 AGENTS.md(给 Codex)
+./remote-claude.sh gen-claude-md 10.17.18.33   # 生成 CLAUDE.local.md(给 Claude)
+./remote-codex.sh  gen-agents     10.17.18.33  # 生成 AGENTS.md(给 Codex)
 
 # 3. 不同终端分别启动,可同时运行
-./remote-claude.sh claude nvidia-18-11          # 终端 A: Claude Code
-./remote-codex.sh  codex  nvidia-18-11          # 终端 B: Codex
+./remote-claude.sh claude 10.17.18.33          # 终端 A: Claude Code
+./remote-codex.sh  codex  10.17.18.33          # 终端 B: Codex
 ```
 
 > ⚠️ **卸载需协调**：任一方 `umount` 后，两个工具都不可访问该目录，需重新 `mount`。
@@ -264,21 +264,21 @@ SSHFS 适合编辑代码，不适合大量文件操作。搜索文件建议用 `
 ### SSHFS 断连后无法操作
 
 ```bash
-./remote-claude.sh umount nvidia-18-11  # 先强制卸载
-./remote-claude.sh mount nvidia-18-11   # 重新挂载
+./remote-claude.sh umount 10.17.18.33  # 先强制卸载
+./remote-claude.sh mount 10.17.18.33   # 重新挂载
 ```
 
 ### 挂载失败排查
 
 ```bash
 # 1. 测试 SSH 连接(远程需在线)
-ssh nvidia-18-11               # 或 ssh claude_<别名> / ssh 用户@IP
+ssh 10.17.18.33               # 或 ssh claude_<别名> / ssh 用户@IP
 
 # 2. 测试远程目录是否存在
-ssh nvidia-18-11 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
+ssh 10.17.18.33 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
 
 # 3. 查看状态
-./remote-claude.sh status nvidia-18-11
+./remote-claude.sh status 10.17.18.33
 ```
 
 ### Claude 执行命令时报错或卡住

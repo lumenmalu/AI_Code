@@ -10,7 +10,7 @@
 ┌──────────────────────────────────────────────────┐
 │  remote-codex.sh (多主机管理器)                   │
 │                                                   │
-│  hosts.d/nvidia-18-11.conf ──> SSHFS ──> Nvidia (10.17.18.11) │
+│  hosts.d/10.17.18.33.conf ──> SSHFS ──> Nvidia (10.17.18.33) │
 │  hosts.d/nvidia-57-100.conf ─> SSHFS ──> Nvidia (192.168.57.100) │
 │  hosts.d/gpu-box.conf ─> SSHFS ──> GPU 服务器      │
 │                                                   │
@@ -32,7 +32,7 @@ codex-ssh/
 ├── README.md              # 本文档
 └── hosts.d/               # 主机配置目录
     ├── README.md          # 配置说明
-    ├── nvidia-18-11.conf  # 10.17.18.11(复用别名 nvidia-18-11)
+    ├── 10.17.18.33.conf  # 无线 Nvidia，复用 Host 10.17.18.33
     ├── nvidia-57-100.conf # 192.168.57.100(复用别名 nvidia-57-100)
     └── ...                # 每台主机一个 .conf 文件
 ```
@@ -61,12 +61,12 @@ cd ~/Documents/AI_Code/Codex/codex-ssh
 ./remote-codex.sh add robot2
 ```
 
-`nvidia-18-11` 与 `nvidia-57-100` 已写好，都对应 `nvidia@<IP>:/home/nvidia/Documents/luchuang/atom_robot_test`，并复用同名 SSH 别名。新机器按提示输入用户名、IP、目录；若 `~/.ssh/config` 已有别名，在「复用的 SSH 别名」里填上即可。
+`10.17.18.33` 与 `nvidia-57-100` 已写好，都对应 `nvidia@<IP>:/home/nvidia/Documents/luchuang/atom_robot_test`，并复用同名 SSH 别名。新机器按提示输入用户名、IP、目录；若 `~/.ssh/config` 已有别名，在「复用的 SSH 别名」里填上即可。
 
 也可以直接复制示例配置:
 
 ```bash
-cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
+cp hosts.d/10.17.18.33.conf hosts.d/robot2.conf
 # 编辑 robot2.conf 修改用户名/IP/目录/挂载点/SSH 别名
 ```
 
@@ -81,17 +81,17 @@ cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
 1. 若 conf 里的 `SSH_ALIAS` 已在 `~/.ssh/config` 中，直接复用，不再生成密钥
 2. 否则生成独立密钥 `~/.ssh/codex_<别名>_key`，把公钥复制到远程（需要输入一次远程密码），并写入 `~/.ssh/config`
 
-`nvidia-18-11` 与 `nvidia-57-100` 已复用同名 SSH 别名，这一步可以跳过。设置后可直接 `ssh nvidia-18-11` 连接。
+`10.17.18.33` 与 `nvidia-57-100` 已复用同名 SSH 别名，这一步可以跳过。设置后可直接 `ssh 10.17.18.33` 连接。
 
 ### 第四步: 日常使用
 
 ```bash
-./remote-codex.sh mount nvidia-18-11      # 挂载远程目录
-./remote-codex.sh gen-agents nvidia-18-11 # 生成 AGENTS.md(远程命令执行说明)
-./remote-codex.sh codex nvidia-18-11      # 启动 Codex 编辑远程代码
+./remote-codex.sh mount 10.17.18.33      # 挂载远程目录
+./remote-codex.sh gen-agents 10.17.18.33 # 生成 AGENTS.md(远程命令执行说明)
+./remote-codex.sh codex 10.17.18.33      # 启动 Codex 编辑远程代码
 ./remote-codex.sh status                  # 查看所有主机状态
-./remote-codex.sh status nvidia-18-11
-./remote-codex.sh umount nvidia-18-11     # 用完后卸载
+./remote-codex.sh status 10.17.18.33
+./remote-codex.sh umount 10.17.18.33     # 用完后卸载
 ```
 
 另一台主机同样操作，把别名换成 `nvidia-57-100`：
@@ -134,7 +134,7 @@ cp hosts.d/nvidia-18-11.conf hosts.d/robot2.conf
 ./remote-codex.sh mount-all
 
 # 分别编辑不同主机的代码
-./remote-codex.sh codex nvidia-18-11
+./remote-codex.sh codex 10.17.18.33
 ./remote-codex.sh codex nvidia-57-100
 
 # 用完后一次卸载
@@ -151,7 +151,7 @@ REMOTE_HOST="IP或域名"            # 远程地址(必填)
 SSH_PORT="22"                     # SSH 端口(可选,默认22)
 REMOTE_DIR="/远程/项目/路径"      # 远程项目目录(必填,绝对路径)
 LOCAL_MOUNT="$HOME/remote/别名"  # 本地挂载点(必填,每台不同;与 claude-ssh 共享)
-SSH_ALIAS="nvidia-18-11"        # 复用已有 SSH 别名(可选,留空则使用文件名别名)
+SSH_ALIAS="10.17.18.33"        # 复用已有 SSH 别名(可选,留空则使用文件名别名)
 SANDBOX_MODE="danger-full-access" # 沙箱模式(可选;远程 ssh 需要完全访问)
 ```
 
@@ -189,11 +189,11 @@ SANDBOX_MODE="danger-full-access"
 同时使用：
 
 ```bash
-./remote-codex.sh  mount nvidia-18-11         # 挂载一次(claude 也可挂,共用)
-./remote-codex.sh  gen-agents     nvidia-18-11 # AGENTS.md(给 Codex)
-./remote-claude.sh gen-claude-md nvidia-18-11 # CLAUDE.local.md(给 Claude)
-./remote-codex.sh  codex  nvidia-18-11        # 终端 A: Codex
-./remote-claude.sh claude nvidia-18-11        # 终端 B: Claude Code
+./remote-codex.sh  mount 10.17.18.33         # 挂载一次(claude 也可挂,共用)
+./remote-codex.sh  gen-agents     10.17.18.33 # AGENTS.md(给 Codex)
+./remote-claude.sh gen-claude-md 10.17.18.33 # CLAUDE.local.md(给 Claude)
+./remote-codex.sh  codex  10.17.18.33        # 终端 A: Codex
+./remote-claude.sh claude 10.17.18.33        # 终端 B: Claude Code
 ```
 
 > ⚠️ 卸载需协调：任一方 `umount` 后两者都不可访问。同时编辑同一文件可能冲突。
@@ -229,13 +229,13 @@ SSHFS 适合编辑代码,不适合大量文件操作。搜索文件建议用 `rg
 
 ```bash
 # 1. 测试 SSH 连接
-ssh nvidia-18-11
+ssh 10.17.18.33
 
 # 2. 测试远程目录是否存在
-ssh nvidia-18-11 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
+ssh 10.17.18.33 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
 
 # 3. 查看状态
-./remote-codex.sh status nvidia-18-11
+./remote-codex.sh status 10.17.18.33
 ```
 
 ## 与 VS Code Remote 的区别

@@ -235,7 +235,7 @@ cmd_add() {
     echo ""
     echo "复用已有 SSH 别名(可选):"
     echo "  若该机器已用 codex-ssh 或其他方式配过免密,填写其 SSH 别名可直接复用(免重新配密钥)。"
-    echo "  例: ~/.ssh/config 里的 nvidia-18-11 / nvidia-57-100 。留空则本工具会单独生成 claude_${alias} 别名。"
+    echo "  例: ~/.ssh/config 里的 10.17.18.33 / nvidia-57-100 。留空则本工具会单独生成 claude_${alias} 别名。"
     # 若 ~/.ssh/config 已有同名 Host,默认建议复用
     local default_alias=""
     if has_ssh_host "$alias"; then
@@ -793,9 +793,9 @@ cmd_help() {
 每个主机一个 .conf 文件,文件名即主机别名。
 
 示例:
-  $0 open nvidia-18-11             # 一键编辑 10.17.18.11 上的 atom_robot_test
-  $0 open nvidia-18-11 -y          # 同上,跳过权限询问
-  $0 check nvidia-18-11            # 诊断该主机
+  $0 open 10.17.18.33             # 一键编辑 10.17.18.33 上的 atom_robot_test
+  $0 open 10.17.18.33 -y          # 同上,跳过权限询问
+  $0 check 10.17.18.33            # 诊断该主机
   $0 mount nvidia-57-100           # 仅挂载 192.168.57.100
   $0 ssh nvidia-57-100             # 远程进入项目目录
   $0 status                        # 查看所有主机状态

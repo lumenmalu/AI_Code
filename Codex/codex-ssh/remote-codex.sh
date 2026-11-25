@@ -171,7 +171,7 @@ cmd_add() {
 
     echo ""
     echo "复用已有 SSH 别名(可选):"
-    echo "  若 ~/.ssh/config 已有该机器(如 nvidia-18-11),填写后挂载与远程命令直接复用,免再配密钥。"
+    echo "  若 ~/.ssh/config 已有该机器(如 10.17.18.33),填写后挂载与远程命令直接复用,免再配密钥。"
     echo "  Claude 与 Codex 填同一个别名即可共用免密。留空则使用本别名 ${alias}。"
     read -rp "复用的 SSH 别名(留空跳过): " ssh_alias
 

@@ -20,7 +20,7 @@
 ┌──────────────────────────────────────────────────────────┐
 │  remote-claude.sh / remote-codex.sh (多主机管理器)        │
 │                                                           │
-│  hosts.d/nvidia-18-11.conf  ──> SSHFS ──> Nvidia (10.17.18.11)    │
+│  hosts.d/10.17.18.33.conf  ──> SSHFS ──> Nvidia (10.17.18.33)    │
 │  hosts.d/nvidia-57-100.conf ──> SSHFS ──> Nvidia (192.168.57.100) │
 │                                                           │
 │  Claude Code / Codex ──> 本地挂载点 ──> 编辑远程文件       │
@@ -92,10 +92,10 @@ sudo apt install openssh-server && systemctl enable --now ssh
 cd /path/to/AI_Code/Claude/claude-ssh
 
 # 推荐一键（自动挂载 + 生成 CLAUDE.local.md + 启动）
-./remote-claude.sh open nvidia-18-11        # 10.17.18.11 / atom_robot_test
-./remote-claude.sh open nvidia-18-11 -y     # 同上,跳过权限询问
-./remote-claude.sh check nvidia-18-11       # 诊断 SSH/目录/挂载
-./remote-claude.sh umount nvidia-18-11      # 用完卸载
+./remote-claude.sh open 10.17.18.33        # 10.17.18.33 / atom_robot_test
+./remote-claude.sh open 10.17.18.33 -y     # 同上,跳过权限询问
+./remote-claude.sh check 10.17.18.33       # 诊断 SSH/目录/挂载
+./remote-claude.sh umount 10.17.18.33      # 用完卸载
 ./remote-claude.sh open nvidia-57-100       # 192.168.57.100 / atom_robot_test
 ```
 
@@ -104,10 +104,10 @@ cd /path/to/AI_Code/Claude/claude-ssh
 ```bash
 cd ~/Documents/AI_Code/Codex/codex-ssh
 
-./remote-codex.sh mount nvidia-18-11        # 1. 挂载远程目录（已复用 SSH 别名 nvidia-18-11）
-./remote-codex.sh gen-agents nvidia-18-11   # 2. 生成 AGENTS.md（告知远程命令执行方式）
-./remote-codex.sh codex nvidia-18-11        # 3. 启动 Codex 编辑远程代码
-./remote-codex.sh umount nvidia-18-11       # 用完卸载
+./remote-codex.sh mount 10.17.18.33        # 1. 挂载远程目录（已复用 SSH 别名 10.17.18.33）
+./remote-codex.sh gen-agents 10.17.18.33   # 2. 生成 AGENTS.md（告知远程命令执行方式）
+./remote-codex.sh codex 10.17.18.33        # 3. 启动 Codex 编辑远程代码
+./remote-codex.sh umount 10.17.18.33       # 用完卸载
 ```
 
 ---
@@ -119,21 +119,21 @@ cd ~/Documents/AI_Code/Codex/codex-ssh
 - **挂载一次共用**：SSHFS 一个挂载点只能挂一次，用任一工具 `mount` 即可，另一工具检测到已挂载会自动复用。
 - **指令文件共存**：Claude 读 `CLAUDE.local.md`、Codex 读 `AGENTS.md`，两个文件共存于挂载点，互不影响。
 - **远程命令共用同一 SSH 别名**：均通过 `ssh <别名> "cd <远程目录> && <命令>"` 执行。
-- **复用免密**：两边都支持 `SSH_ALIAS`，指向 `~/.ssh/config` 里已有的别名。`nvidia-18-11`、`nvidia-57-100` 直接复用同名 SSH 别名，免密只配一次。
+- **复用免密**：两边都支持 `SSH_ALIAS`，指向 `~/.ssh/config` 里已有的别名。`10.17.18.33`、`nvidia-57-100` 直接复用同名 SSH 别名，免密只配一次。
 
 同时使用流程：
 
 ```bash
 # 1. 挂载一次（任一工具即可，二者挂载点相同）
-./remote-claude.sh mount nvidia-18-11
+./remote-claude.sh mount 10.17.18.33
 
 # 2. 生成两个指令文件（各自生成，共存于同一挂载点）
-./remote-claude.sh gen-claude-md nvidia-18-11   # CLAUDE.local.md（给 Claude）
-./remote-codex.sh  gen-agents     nvidia-18-11  # AGENTS.md（给 Codex）
+./remote-claude.sh gen-claude-md 10.17.18.33   # CLAUDE.local.md（给 Claude）
+./remote-codex.sh  gen-agents     10.17.18.33  # AGENTS.md（给 Codex）
 
 # 3. 不同终端分别启动，可同时运行
-./remote-claude.sh claude nvidia-18-11          # 终端 A: Claude Code
-./remote-codex.sh  codex  nvidia-18-11          # 终端 B: Codex
+./remote-claude.sh claude 10.17.18.33          # 终端 A: Claude Code
+./remote-codex.sh  codex  10.17.18.33          # 终端 B: Codex
 ```
 
 > ⚠️ **卸载需协调**：任一方 `umount` 后，两个工具都不可访问该目录，需重新 `mount`。
@@ -219,8 +219,8 @@ SSHFS 适合编辑代码，不适合大量文件操作。搜索文件建议用 `
 ### SSHFS 断连后无法操作
 
 ```bash
-./remote-claude.sh umount nvidia-18-11  # 先强制卸载（codex 同理）
-./remote-claude.sh mount nvidia-18-11   # 重新挂载
+./remote-claude.sh umount 10.17.18.33  # 先强制卸载（codex 同理）
+./remote-claude.sh mount 10.17.18.33   # 重新挂载
 ```
 
 ### AI 工具执行命令时报错或卡住
