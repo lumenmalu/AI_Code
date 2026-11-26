@@ -1,13 +1,14 @@
 # AI 多主机远程开发工具集
 
-通过 **SSHFS** 将多台远程电脑的目录挂载到本地，在本地运行 **Claude Code** / **Codex** 编辑远程代码，命令则通过 **SSH** 在远程执行。
+通过 **SSHFS** 将多台远程电脑的目录挂载到本地，在本地运行 **Antigravity (`agy`)** / **Claude Code** / **Codex** 编辑远程代码，命令则通过 **SSH** 在远程执行。
 
 > 远程电脑**无需安装任何 AI 工具**，只需要开启 SSH 服务。
 
-本仓库包含两套对称工具，可单独使用，也可对同一台远程机器**同时使用**：
+本仓库包含三套对称工具，可单独使用，也可对同一台远程机器**同时使用**：
 
 | 工具 | 路径 | 本地 AI 工具 | 指令文件 |
 |------|------|-------------|---------|
+| antigravity-ssh | [`Antigravity/antigravity-ssh/`](Antigravity/antigravity-ssh/) | Antigravity CLI (`agy`) | `GEMINI.md` |
 | claude-ssh | [`Claude/claude-ssh/`](Claude/claude-ssh/) | Claude Code | `CLAUDE.local.md` |
 | codex-ssh | [`Codex/codex-ssh/`](Codex/codex-ssh/) | Codex CLI | `AGENTS.md` |
 
@@ -40,6 +41,12 @@
 ```text
 AI_Code/
 ├── README.md                     # 本文档（项目总览）
+├── Antigravity/
+│   └── antigravity-ssh/
+│       ├── remote-antigravity.sh # Antigravity (agy) 多主机管理入口
+│       ├── GEMINI-template.md    # GEMINI.md 模板
+│       ├── README.md             # antigravity-ssh 详细文档
+│       └── hosts.d/              # 主机配置目录（每台一个 .conf）
 ├── Claude/
 │   └── claude-ssh/
 │       ├── remote-claude.sh      # Claude Code 多主机管理入口
@@ -85,6 +92,18 @@ sudo apt install openssh-server && systemctl enable --now ssh
 ---
 
 ## 快速开始
+
+### 用 Antigravity（antigravity-ssh）
+
+```bash
+cd /home/luchuang/lumenma_code/AI_Code/Antigravity/antigravity-ssh
+
+# 推荐一键（自动挂载 + 生成 GEMINI.md + 启动 agy）
+./remote-antigravity.sh open nvidia-57-100           # 编辑 192.168.57.100 上的 atom_robot_test
+./remote-antigravity.sh open nvidia-57-100 -y        # 同上,跳过权限询问(更流畅)
+./remote-antigravity.sh check nvidia-57-100          # 诊断 SSH/目录/挂载
+./remote-antigravity.sh umount nvidia-57-100         # 用完后卸载
+```
 
 ### 用 Claude Code（claude-ssh）
 
@@ -233,7 +252,9 @@ SSHFS 适合编辑代码，不适合大量文件操作。搜索文件建议用 `
 
 ## 详细文档
 
+- [antigravity-ssh 使用文档](Antigravity/antigravity-ssh/README.md)
 - [claude-ssh 使用文档](Claude/claude-ssh/README.md)
 - [codex-ssh 使用文档](Codex/codex-ssh/README.md)
+- [antigravity-ssh 主机配置说明](Antigravity/antigravity-ssh/hosts.d/README.md)
 - [claude-ssh 主机配置说明](Claude/claude-ssh/hosts.d/README.md)
 - [codex-ssh 主机配置说明](Codex/codex-ssh/hosts.d/README.md)
