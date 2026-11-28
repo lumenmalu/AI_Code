@@ -1,0 +1,44 @@
+# 真机安全默认拦截规则: 每行一个 ERE,对命令全文(含 ssh 包裹内容、经 stdin 传给远程 shell 的脚本)匹配,命中即阻止。
+# 匹配前去掉反斜杠续行与引号,整段作为一条记录匹配(lib/rules-match.sh)。
+# 宁可误拦: 被拦的命令由人在自己的终端执行。项目专属规则写在 hosts.d/<主机>.conf 的 DENY_REGEX_EXTRA。
+# 启动节点(可能直接下发控制指令)
+\bros2[[:space:]]+(launch|run)\b
+# 对运行中系统写入: 话题发布、服务/动作调用、改参数、切生命周期、切控制器
+\bros2[[:space:]]+topic[[:space:]]+pub\b
+\bros2[[:space:]]+service[[:space:]]+call\b
+\bros2[[:space:]]+action[[:space:]]+send_goal\b
+\bros2[[:space:]]+param[[:space:]]+(set|load|delete)\b
+\bros2[[:space:]]+lifecycle[[:space:]]+set\b
+# 回放录包(会重发指令话题)、动态加载组件
+\bros2[[:space:]]+bag[[:space:]]+play\b
+\brosbag[[:space:]]+play\b
+\bros2[[:space:]]+component[[:space:]]+(load|standalone)\b
+\bros2[[:space:]]+control[[:space:]]+(switch_controllers|set_controller_state|load_controller|unload_controller|set_hardware_component_state)\b
+# ROS 1 遗留
+\b(roslaunch|rosrun)\b
+\brostopic[[:space:]]+pub\b
+\brosservice[[:space:]]+call\b
+# CAN / 串口直接写
+\b(cansend|cangen|canplayer)\b
+\bip[[:space:]]+link[[:space:]]+set\b
+\bstty\b
+>[[:space:]]*/dev/(tty[A-Za-z]|serial/)
+\btee\b[^;&|]*/dev/(tty|serial/)
+# GPIO(电机电源继电器、急停线): 写入 sysfs 或用 libgpiod 置位;读取(cat、gpioget)放行
+>[[:space:]]*/sys/class/(gpio|pwm)
+\btee\b[^;&|]*/sys/class/(gpio|pwm)
+\bgpioset\b
+# 服务启停、重启机器
+\bsystemctl[[:space:]]+(start|stop|restart|reload|enable|disable|kill|isolate)\b
+\b(reboot|shutdown|poweroff|halt)\b
+\b(init|telinit)[[:space:]]+[0-6sSqQ]\b
+# 杀进程: 杀掉控制器/驱动节点会让动态平衡系统失稳
+\b(kill|pkill|killall)\b
+# 容器: 启动或在容器内执行(控制栈常跑在容器里)
+\bdocker[[:space:]]+(run|start|restart|exec|compose[[:space:]]+(up|start|restart|run|exec))\b
+\bdocker-compose[[:space:]]+(up|start|restart|run|exec)\b
+# 刷固件 / 写块设备
+\b(dfu-util|fastboot|st-flash|openocd|esptool(\.py)?|avrdude|flash\.sh)\b
+\bdd[[:space:]].*of=/dev/
+# 提权
+\bsudo\b

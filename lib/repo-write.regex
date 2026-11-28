@@ -1,0 +1,16 @@
+# 整仓库/工作区写操作: 每行一个 ERE。匹配对象: ssh 参数全文(+ 经 stdin 传给远程 shell 的脚本),或本地 git 命令全文;
+# 匹配前去掉续行与引号(lib/rules-match.sh)。命中后由 remote-guard.sh 列出远程未提交改动并要求用户确认;
+# 有其他活跃 AI 会话时直接拒绝。git 与子命令之间允许任意全局选项(-C/-c/--git-dir/--no-pager/-P …)。
+# 丢弃或覆盖工作区改动的子命令(含 git checkout -- <file>,可能丢掉别人的修改)
+(^|[^[:alnum:]_-])git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(checkout|switch|restore|reset|clean|rebase|merge|pull|am|cherry-pick|revert|rm)([[:space:]]|$|[;&|)])
+# git stash 的写操作(list/show 只读,放行)
+(^|[^[:alnum:]_-])git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+stash([[:blank:]]+(push|save|pop|apply|drop|clear|-)|[[:blank:]]*([^[:blank:][:alnum:]_-]|$))
+# 底层命令: 反向应用补丁、读树并更新工作区、强制检出索引、删除 worktree
+(^|[^[:alnum:]_-])git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+apply([^;&|]*[[:space:]])?(-R|--reverse)([[:space:]]|$|[;&|)])
+(^|[^[:alnum:]_-])git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+read-tree([^;&|]*[[:space:]])?-[[:alnum:]]*u
+(^|[^[:alnum:]_-])git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+checkout-index([^;&|]*[[:space:]])?(-[[:alnum:]]*f|--force)
+(^|[^[:alnum:]_-])git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+worktree[[:space:]]+remove([[:space:]]|$|[;&|)])
+# 就地格式化
+clang-format([^;&|]*[[:space:]])?-i([[:space:]]|$|[;&|)])
+(^|[^[:alnum:]_-])(black|autopep8|yapf|isort)([[:space:]]|$)
+(^|[^[:alnum:]_-])ruff[[:space:]]+(format|check[^;&|]*--fix)
