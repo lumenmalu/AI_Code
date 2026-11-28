@@ -1,0 +1,23 @@
+# Local AI tool runtime files
+.claude/
+.cursor/
+.codex/
+.gemini/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Temporary local backups
+*.bak
+*.tmp
+
+# 审计快照含本机路径、主机名与安全配置,默认导出到仓库外;旧版本留在这里的不入库
+config_hub/exports/
+
+# 会话导出: local_only/ 为默认本地私密目录(永不入库); shared/ 为显式筛选后可提交目录
+session_exports/local_only/*
+!session_exports/local_only/.gitkeep
+
+# 动态 worktree/项目登记文件（随建随删，不污染仓库状态）
+hosts.d/*.projects
