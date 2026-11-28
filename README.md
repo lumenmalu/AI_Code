@@ -1,12 +1,56 @@
-# AI 远程开发工具（SSHFS + SSH）
+# AI_Code — 多 AI 工程配置中心 + 远程开发工具（SSHFS + SSH）
 
-在本地运行 **Claude Code / Codex / Antigravity (`agy`)**，通过 SSHFS 编辑远程电脑上的代码，编译、测试、运行通过 SSH 在远程执行。远程电脑**不安装任何 AI 工具**，只需要 sshd。
+本仓库统一管理 **Claude Code / Codex / Antigravity (`agy`)** 的两大基础设施：
 
-| 工具 | 入口 | 开发说明怎么给到 AI |
-|---|---|---|
-| Claude | [`Claude/claude-ssh/remote-claude.sh`](Claude/claude-ssh/remote-claude.sh) | 启动参数注入，不写项目文件 |
-| Codex | [`Codex/codex-ssh/remote-codex.sh`](Codex/codex-ssh/remote-codex.sh) | 启动参数注入，不写项目文件 |
-| agy | [`Antigravity/antigravity-ssh/remote-antigravity.sh`](Antigravity/antigravity-ssh/remote-antigravity.sh) | 写入项目根 `GEMINI.md` 的标记段 |
+1. **多 AI 配置管控中心（[`config_hub/`](config_hub/ARCHITECTURE.md) + `bin/ai_config`）**：把跨项目通用的个人基线（L1）、实时机器人领域条件规则与开放标准 Skills（L2）、各 AI 的声明式配置补丁（不锁模型、不削弱原生能力、不混入单项目细节）纳入 Git 唯一真源；随时一键体检、脱敏导出、跨 AI 盲审，重装/换机 10 秒复原。
+2. **远程开发与真机门禁（`bin/ai_remote` + `hosts.d/` + `lib/`）**：在本地运行三大 AI CLI，通过 SSHFS 编辑远程电脑代码，编译、测试、运行通过 SSH 在远程执行；远程电脑**不安装任何 AI 工具**，只需要 sshd。
+
+---
+
+## 多 AI 配置中心速查（`bin/ai_config`）
+
+```bash
+./bin/ai_config overview               # 全景总览：每个 AI 工具上你的全部个人规则、Skills、Hooks、MCP、插件与可还原备份
+./bin/ai_config status                 # 一屏查看 Claude / Codex / agy 的版本、模型、规则体积、Skills/插件与健康度
+./bin/ai_config doctor                 # 防削弱自动体检（抓思考语言限制、effort 降档、死路径、失效软链、插件膨胀、单项目泄漏）
+./bin/ai_config inspect all            # 查看各 AI 当前生效的完整配置（自动脱敏密钥）
+./bin/ai_config diff antigravity       # 只读预览与 config_hub 真源的精确差异（支持 antigravity/claude/codex/all）
+./bin/ai_config apply antigravity --dry-run  # 演练应用（不落盘）
+./bin/ai_config apply antigravity            # 仅对显式指定的单个 AI 事务式应用（原子写入 + 自动生成可还原快照）
+./bin/ai_config backups                # 查看全部可一键还原的历史快照列表
+./bin/ai_config rollback antigravity   # 一键还原至最近一次 apply 前的完整状态（删掉新建软链、恢复原文件与旧目录，且还原本身也可撤销）
+./bin/ai_config export                 # 导出脱敏审计快照到 ~/.local/state/ai_config/exports/(仓库外,0600)
+```
+
+- **设计原理、四层隔离、防削弱五铁律与自进化 5 步流水线**：详见 [`config_hub/ARCHITECTURE.md`](config_hub/ARCHITECTURE.md) 与 [`config_hub/manifest.toml`](config_hub/manifest.toml)。
+- **跨 AI 盲审与外部技巧吸收提示词**：[`config_hub/prompts/`](config_hub/prompts/)。
+
+## 一步启用全局快捷命令（可选，建议放到 `~/.bashrc`）
+
+```bash
+echo 'export PATH="$HOME/lumenma_code/AI_Code/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+配置完成后，可在**任意目录**直接执行（无需先 `cd` 到仓库）：
+
+```bash
+ai_remote agy open nvidia-57-100:atom_robot_test
+ai_remote claude worktree nvidia-57-100:atom_robot_test human_interaction
+ai_config overview
+ai_history -k 头部随动
+ai_session_export --list
+```
+
+---
+
+## 远程开发入口（SSHFS + SSH）
+
+| 工具 | 统一命令 | 底层适配器与专属文档 | 开发说明怎么给到 AI |
+|---|---|---|---|
+| Claude | `./bin/ai_remote claude` | [`lib/adapters/claude.sh`](lib/adapters/claude.sh) · [说明](config_hub/adapters/claude/README.md) | 启动参数注入，不写项目文件 |
+| Codex | `./bin/ai_remote codex` | [`lib/adapters/codex.sh`](lib/adapters/codex.sh) · [说明](config_hub/adapters/codex/README.md) | 启动参数注入，不写项目文件 |
+| agy | `./bin/ai_remote agy` | [`lib/adapters/antigravity.sh`](lib/adapters/antigravity.sh) · [说明](config_hub/adapters/antigravity/README.md) | 写入项目根 `GEMINI.md` 的标记段 |
 
 三个入口命令完全相同，共用 [`hosts.d/`](hosts.d/README.md) 配置和 [`lib/`](lib/) 实现。
 
@@ -21,20 +65,20 @@ ssh <别名> "cd <远程目录> && <命令>"                       编译/测试
 
 ```bash
 sudo apt install sshfs jq
-cd Claude/claude-ssh                                     # Codex / agy 换对应目录即可
+cd /home/luchuang/lumenma_code/AI_Code
 
-./remote-claude.sh check nvidia-57-100                   # 诊断 SSH、连接复用、目录、挂载
-./remote-claude.sh open nvidia-57-100                    # 挂载并启动(默认项目)
-./remote-claude.sh open nvidia-57-100:atom_robot_test    # 指定项目
-./remote-claude.sh umount nvidia-57-100                  # 卸载(有进程在用时拒绝)
+./bin/ai_remote claude check nvidia-57-100                   # 诊断 SSH、连接复用、目录、挂载(claude/codex/agy 均可)
+./bin/ai_remote claude open nvidia-57-100                    # 挂载并启动(默认项目)
+./bin/ai_remote agy open nvidia-57-100:atom_robot_test       # 指定项目
+./bin/ai_remote claude umount nvidia-57-100                  # 卸载(有进程在用时拒绝)
 ```
 
 新主机：
 
 ```bash
-./remote-claude.sh add robot3          # 交互生成 hosts.d/robot3.conf
-./remote-claude.sh setup-ssh robot3    # 免密登录 + 生成带 ControlMaster 的 ssh 别名
-./remote-claude.sh cm-setup robot3     # 已有别名、只缺连接复用时用这个
+./bin/ai_remote claude add robot3          # 交互生成 hosts.d/robot3.conf
+./bin/ai_remote claude setup-ssh robot3    # 免密登录 + 生成带 ControlMaster 的 ssh 别名
+./bin/ai_remote claude cm-setup robot3     # 已有别名、只缺连接复用时用这个
 ```
 
 **必须免密 + ControlMaster**：每条远程命令都复用同一条 SSH 连接（实测单次往返约 7 ms），AI 执行命令才不卡。没有免密别名的主机，`open` 会直接拒绝并提示先运行 `setup-ssh`。
@@ -42,10 +86,15 @@ cd Claude/claude-ssh                                     # Codex / agy 换对应
 ## 多项目、多 AI 同时开发
 
 ```bash
-./remote-claude.sh add-project nvidia-57-100 ros_ws /home/nvidia/ros2_ws/src
-./remote-claude.sh open nvidia-57-100:atom_robot_test     # 终端 A
-./remote-claude.sh open nvidia-57-100:ros_ws              # 终端 B
-./remote-claude.sh worktree nvidia-57-100:atom_robot_test feat-x   # 同一仓库并行: 远程建 worktree 并登记为新项目
+./bin/ai_remote claude add-project nvidia-57-100 ros_ws /home/nvidia/ros2_ws/src
+./bin/ai_remote claude open nvidia-57-100:atom_robot_test     # 终端 A
+./bin/ai_remote agy open nvidia-57-100:ros_ws                 # 终端 B
+./bin/ai_remote claude worktree nvidia-57-100:atom_robot_test human_interaction
+                                                              # 同一仓库并行: 远程建 <基础>_worktree_<任务名> 并 1:1 登记挂载(默认分支 feature/<任务名>)
+./bin/ai_remote claude worktree-list nvidia-57-100:atom_robot_test
+                                                              # 查看远程所有 worktree 与本地挂载状态
+./bin/ai_remote claude worktree-remove nvidia-57-100:atom_robot_test_worktree_human_interaction
+                                                              # 安全卸载、移除远程 worktree、prune 并清理登记(--delete-branch 顺便删已合并分支)
 ```
 
 - 你本人和多个 AI 可以同时改同一台远程电脑。远程目录是唯一真源，改动最多延迟 1–5 s 可见。
@@ -75,11 +124,12 @@ cd Claude/claude-ssh                                     # Codex / agy 换对应
 # hosts.d/<主机>.conf 里按项目开启
 PROJECT_MODES=([atom_robot_test]=sync)
 
-./remote-claude.sh pull nvidia-57-100:atom_robot_test           # 第一次: 远程 -> 本地
-./remote-claude.sh open nvidia-57-100:atom_robot_test           # 启动前先预览,有删除会先问你
-./remote-claude.sh sync nvidia-57-100:atom_robot_test --dry-run # 手动预览
+./bin/ai_remote claude pull nvidia-57-100:atom_robot_test           # 第一次: 远程 -> 本地
+./bin/ai_remote claude open nvidia-57-100:atom_robot_test           # 启动前先预览,有删除会先问你
+./bin/ai_remote claude sync nvidia-57-100:atom_robot_test --dry-run # 手动预览
 ```
 
+- **远程目录限制**：sync 项目的远程目录不能是 `/`、一级目录或家目录本身（推送带 `--delete`）。
 - **推送方式**：`rsync -rlpt --delete`，`build/ install/ log/ .git` 不推送，远程的这几个目录也不会被删。要排除更多路径，在 conf 里写 `SYNC_EXCLUDES=(…)`。
 - **自动推送**：每次 Edit/Write 后自动推送。推送失败时会告诉 AI“远程是旧代码”。
 - **会删除远程文件时**（远程有、本地没有的文件，例如远程录的包、标定结果），自动推送和 `sync` 都**不执行**，而是列出这些文件。你确认要删时，运行 `sync <目标> --allow-delete`；要保留，就把它们移出项目目录，或者先拉回本地。
@@ -89,7 +139,7 @@ PROJECT_MODES=([atom_robot_test]=sync)
 AI 忘了加 `ssh` 时，命令会在本地跑错机器。`--rewrite` 会把没包 ssh 的命令自动改写成 `ssh <别名> 'cd <远程目录> && <命令>'`，命令里的本地挂载路径也会换成远程路径。
 
 ```bash
-./remote-claude.sh open nvidia-57-100 --rewrite    # 单次启用
+./bin/ai_remote claude open nvidia-57-100 --rewrite    # 单次启用
 REWRITE_BASH="yes"                                 # 或写进 conf 常开(只对 Claude 生效,Codex/agy 忽略)
 ```
 
@@ -104,13 +154,15 @@ REWRITE_BASH="yes"                                 # 或写进 conf 常开(只�
 hosts.d 里的主机默认 `ROBOT="yes"`，即连接着真实执行器。对这类主机：
 
 - **禁止跳过权限**：拒绝 `-y`。conf 里写 `SKIP_PERMISSIONS=yes`、`SANDBOX_MODE=danger-full-access`，或给 agy 加跳过权限的参数，启动前就会报错。
+- **钉死人工确认**：启动时显式指定权限模式，覆盖各工具全局配置里的自动模式：Claude `--permission-mode manual`、Codex `-a on-request`、agy `--mode accept-edits`，并经会话专用 `--settings` 注入 `permissions.ask: ["command(*)"]`，每条命令都要确认（agy 1.5.19 的 ask 规则每次都询问、Auto 模式下也生效；全局 settings 里已有的 allow/deny 原样带上，全局 settings 不是合法 JSON 时拒绝启动）。经 `--` 透传或写在 `AGY_EXTRA_ARGS` 里的只能是同等或更严的模式（Claude `manual`/`plan`，agy `accept-edits`/`plan`）。`ROBOT=no` 的主机不钉，沿用全局配置（如 auto）。
 - **命令门禁**：`open` 把会话专用的 `ssh`、`git` 包装放到 PATH 最前面，对三个 AI 都生效，实现见 [`lib/remote-guard.sh`](lib/remote-guard.sh)。
-  - 只要 ssh 到任何一台真机主机，命令文本和经 stdin 传入的脚本（`bash -s`、heredoc）一旦命中 [`lib/robot-deny.regex`](lib/robot-deny.regex) 就拒绝，exit 126。规则覆盖 `ros2 launch/run`、`topic pub`、`service call`、`bag play`、`cansend`、写串口或 GPIO、`kill`、`docker run`、`systemctl`、`reboot`、`sudo` 等。
-  - 会丢改动的操作（`git checkout/reset/clean/stash`、全仓库格式化，规则见 [`lib/repo-write.regex`](lib/repo-write.regex)）：
+  - 只要 ssh 到任何一台真机主机，命令文本和经 stdin 传入的脚本（`bash -s`、heredoc）一旦命中 [`lib/robot-deny.regex`](lib/robot-deny.regex) 就拒绝，exit 126。规则覆盖 `ros2 launch/run`、`topic pub`、`service call`、`bag play`、`cansend`、`ip link set`、写串口 / GPIO / I2C / 寄存器、内核模块装卸、`kill`、容器启停、`systemctl`/`service`、`reboot`、`sudo`/`su`/`pkexec` 等；选项插在命令和子命令之间（`systemctl --user stop`、`docker compose -f x up`）同样拦截。远程命令以 `ssh -G` 的生效配置为准，`-F` 或 ssh 配置里的 `RemoteCommand` 也检查。
+  - 会丢改动的操作（`git checkout/reset/clean/stash`、全仓库格式化，规则见 [`lib/repo-write.regex`](lib/repo-write.regex)；本地 git 别名按展开后的命令检查）：
     - 远程同一目录还有其他 AI 会话时，直接拒绝；
     - 否则列出远程未提交的改动，你确认后，AI 才能带 `RC_CONFIRM=<令牌>` 重跑；
     - 改动内容一有变化，令牌就失效。
   - 任何环节出错都按拒绝处理（fail closed）。审计日志在 `~/.cache/remote-ai/audit/audit.log`。
+- **透传参数限制**：`open … --` 之后不允许跳过权限、预先批准工具或关闭 hook 的参数（`--bare`、`--allowedTools`、Codex 的 `-a`/`-s`/`-p`/`-c` 等），所有主机都生效；ROBOT=no 需要跳过权限时用 `-y`。透传与 `AGY_EXTRA_ARGS` 共用一份检查（`cli_arg_violation`）。
 - **Claude 的额外检查**：Claude 另挂一个 PreToolUse hook（[`lib/guard-bash.sh`](lib/guard-bash.sh)），本地命令也按同一套规则检查。
 
 **门禁的边界**：它只看命令文本，拦不住 Python 脚本内部发出的指令，也拦不住远程脚本文件里的动作，或者用绝对路径 `/usr/bin/ssh` 的调用；令牌本身 AI 也看得到。真正可靠的边界，是在远程给 AI 建一个低权限账号：不给 sudo，不加 dialout/CAN 组。
@@ -152,9 +204,9 @@ Codex 和 agy 会原生读取 `AGENTS.md`。2026-11-28 在临时仓库实测：a
 **第 1 步：找到对话**
 
 ```bash
-tools/ai-history.sh                    # 三个工具各列最近 10 个对话
-tools/ai-history.sh claude -n 30       # 只看 Claude,列 30 个
-tools/ai-history.sh -k 头部随动        # 按关键词找,提示词、回复、命令输出都算
+./bin/ai_history                       # 三个工具各列最近 10 个对话（等价 tools/ai-history.sh）
+./bin/ai_history claude -n 30          # 只看 Claude,列 30 个
+./bin/ai_history -k 头部随动           # 按关键词找,提示词、回复、命令输出都算
 ```
 
 每个对话会显示：最后活动时间、对话 ID、项目目录、首条提示词，以及一条能直接复制的**恢复命令**。脚本只读，不改任何记录。
@@ -164,7 +216,7 @@ tools/ai-history.sh -k 头部随动        # 按关键词找,提示词、回复�
 执行第 1 步给出的恢复命令，例如：
 
 ```bash
-Claude/claude-ssh/remote-claude.sh open nvidia-57-100:atom_robot_test -- --resume <对话ID>
+./bin/ai_remote claude open nvidia-57-100:atom_robot_test -- --resume <对话ID>
 ```
 
 完整的历史会在工具界面里显示，往上翻就能看；接着输入就能继续对话。想直接用工具自带的列表选择，也可以这样：
@@ -177,9 +229,21 @@ Claude/claude-ssh/remote-claude.sh open nvidia-57-100:atom_robot_test -- --resum
 
 务必通过本工具的 `open … --` 恢复。在挂载目录里直接运行 `claude --resume`，恢复的会话没有命令门禁，也没有开发说明。
 
-**第 3 步（可选）：保存成文本**
+**第 3 步（可选）：单独导出某次会话为干净的 Markdown**
 
-在 Claude 会话里输入 `/export ~/ai-logs/export/<日期>-<主题>.md`。Codex 在会话里用 `/rollout` 查看记录文件的路径，复制出来即可；agy 没有导出命令。
+统一使用 `./bin/ai_session_export`（同时支持 **agy / Claude Code / Codex**，自动脱敏密钥、原子写入），默认输出到本仓库的 [`session_exports/`](session_exports/README.md) 两个隔离目录：
+- `session_exports/local_only/`：**默认（不提交，已写入 `.gitignore`，权限 `0700/0600`）**
+- `session_exports/shared/`：**显式加 `--shared` / `--commit` 才写入（Git 跟踪，强制脱敏，拒绝 `--no-mask`）**
+
+```bash
+./bin/ai_session_export --list                                        # 列出三端最近会话及导出命令
+./bin/ai_session_export <会话ID或唯一前缀>                              # 默认导出到 session_exports/local_only/（不提交）
+./bin/ai_session_export <ID> --full --name ai_config_hub_design       # 含折叠思考与工具输出，自动加 _full 后缀
+./bin/ai_session_export <ID> --shared --name ai_config_hub_design     # 导出到 session_exports/shared/（准备提交）
+./bin/ai_session_export --latest --tool agy                           # 导出最近一次 agy 会话
+```
+
+也可通过 `-o <路径>` 或 `--stdout` 覆盖默认路径；Claude 会话内仍可用原生 `/export`。
 
 **保留期限**：
 - Claude 按默认设置，30 天后自动删除旧对话；要长期保留的，用第 3 步导出。
@@ -201,6 +265,7 @@ sshfs 低于 3.7.6 时存在 CVE-2026-47187 和 CVE-2026-48711。Ubuntu 24.04 �
 
 ## 常见问题
 
+- **Warp 里误按 Ctrl+Z，提示 `[1]+ 已停止`**：进程只是被挂起，没有退出，对话也还在。在同一个终端输入 `fg` 回车；有多个任务时先 `jobs`，再 `fg %1`。不要按 `Ctrl+C`，那会终止进程。`fg` 提示没有这个任务时，进程已经结束，用上方向键取出原命令重新执行。关掉整个终端后要接着看对话，用下面的「查看历史对话」，不要用 `fg`。
 - **挂载失效或卡住**：重新 `open`/`mount` 会自动恢复，也可以 `umount <主机> --force`。
 - **`/dev/fuse` 不存在**：`sudo modprobe fuse && sudo apt install fuse3`。
 - **Codex 无法 ssh**：脚本已经加了 `-c sandbox_workspace_write.network_access=true`。如果 Codex 沙箱报 `bwrap: setting up uid map`，原因是 Ubuntu 的 `kernel.apparmor_restrict_unprivileged_userns=1`。
@@ -210,5 +275,8 @@ sshfs 低于 3.7.6 时存在 CVE-2026-47187 和 CVE-2026-48711。Ubuntu 24.04 �
 ## 测试
 
 ```bash
-tests/run.sh      # 离线测试,ssh/sshfs 全部用桩替换,约 50 s
+tests/run.sh                    # 全部离线测试：SSHFS / 门禁 / worktree / tools（shell 用例）+ config_hub（python unittest），约 65 s
+python3 -I -m unittest discover -s tests -p "test_*.py"   # 只跑 config_hub
+shellcheck -S warning lib/*.sh tools/*.sh tests/run.sh config_hub/scripts/statusline.sh bin/ai_remote bin/ai_config */*-ssh/remote-*.sh
+                                # 与 CI 同版本: pipx install shellcheck-py==0.11.0.1(或装进任意 venv)
 ```
