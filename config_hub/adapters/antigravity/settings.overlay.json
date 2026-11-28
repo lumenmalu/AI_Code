@@ -1,0 +1,23 @@
+{
+  "set": {
+    "agentMode": "accept-edits",
+    "permissions": {
+      "allow": [
+        "read_file(${HOME}/remote)",
+        "read_file(${AI_CODE_ROOT})",
+        "read_file(${HOME}/.gemini)"
+      ],
+      "deny": [
+        "write_file(.env)",
+        "write_file(**/.env)"
+      ]
+    },
+    "statusLine": {
+      "type": "command",
+      "command": "${HOME}/.gemini/antigravity-cli/statusline.sh",
+      "stack_with_default": true,
+      "padding": 1
+    }
+  },
+  "unset": []
+}

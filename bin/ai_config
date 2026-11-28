@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Unified Multi-AI Config Control CLI (`overview` / `status` / `doctor` / `inspect` / `diff` / `apply` / `backups` / `rollback` / `export`)
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+exec python3 -I "${SCRIPT_DIR}/../config_hub/scripts/config_manager.py" "$@"

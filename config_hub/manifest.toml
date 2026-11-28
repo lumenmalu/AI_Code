@@ -1,0 +1,70 @@
+# AI_Code Config Hub Manifest (Single Source of Truth)
+# 本文件被 config_manager.py 直接解析（Python 3.12 原生 tomllib，零第三方依赖）。
+# 新增/删减规则、Skill 或调整体检阈值只需改此处，执行 `./bin/ai_config doctor` 即可校验。
+
+version = 2
+owner = "luchuang"
+
+[budgets]
+global_rules_warn_lines = 60
+global_rules_fail_lines = 120
+global_rules_warn_bytes = 2800
+global_rules_fail_bytes = 5500
+global_skills_warn_count = 12
+enabled_plugins_warn_count = 5
+
+[global]
+core_principles = "global/core_principles.md"
+statusline_source = "scripts/statusline.sh"
+
+[domains.robotics_rt]
+enabled = true
+rules = [
+  "domains/robotics_rt/rules/realtime_cpp.md",
+  "domains/robotics_rt/rules/robot_config.md",
+  "domains/robotics_rt/rules/docs_governance.md",
+]
+skills = [
+  "domains/robotics_rt/skills/rt_control_review",
+  "domains/robotics_rt/skills/trace_diagnostics",
+  "domains/robotics_rt/skills/hardware_runbook",
+  "domains/robotics_rt/skills/oss_library_eval",
+]
+
+[meta]
+skills = [
+  "meta_skills/ai_config_audit",
+  "meta_skills/prompt_absorber",
+]
+
+[legacy]
+# 迁移到下划线规范的 Claude 旧规则文件名（apply claude 时先备份再退场，避免双份加载）
+claude_retired_rules = [
+  "realtime-cpp.md",
+  "robot-config.md",
+  "docs.md",
+]
+
+[targets.antigravity]
+global_rules = "~/.gemini/GEMINI.md"
+skills_dir = "~/.gemini/config/skills"
+shared_skills_dir = "~/.agents/skills"
+hooks_file = "~/.gemini/config/hooks.json"
+settings_file = "~/.gemini/antigravity-cli/settings.json"
+settings_overlay = "adapters/antigravity/settings.overlay.json"
+statusline = "~/.gemini/antigravity-cli/statusline.sh"
+
+[targets.claude]
+global_rules = "~/.claude/CLAUDE.md"
+rules_dir = "~/.claude/rules"
+skills_dir = "~/.claude/skills"
+settings_file = "~/.claude/settings.json"
+settings_overlay = "adapters/claude/settings.overlay.json"
+statusline = "~/.claude/statusline.sh"
+mcp_state_file = "~/.claude.json"
+
+[targets.codex]
+global_rules = "~/.codex/AGENTS.md"
+skills_dir = "~/.agents/skills"
+settings_file = "~/.codex/config.toml"
+settings_overlay = "adapters/codex/config.overlay.toml"

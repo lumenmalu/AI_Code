@@ -1,0 +1,25 @@
+{
+  "set": {
+    "permissions": {
+      "defaultMode": "acceptEdits",
+      "deny": [
+        "Edit(.env)",
+        "Edit(**/.env)",
+        "Write(.env)",
+        "Write(**/.env)"
+      ]
+    },
+    "statusLine": {
+      "type": "command",
+      "command": "${HOME}/.claude/statusline.sh"
+    }
+  },
+  "unset": [
+    "modelSettings.claude-opus-5-5.effortLevel",
+    "skipDangerousModePermissionPrompt",
+    "env.DISABLE_UPDATES",
+    "env.ENABLE_CLAUDEAI_MCP_SERVERS",
+    "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"
+  ]
+}

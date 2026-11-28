@@ -1,0 +1,20 @@
+# Declarative Codex CLI overlay (applied ONLY when you explicitly run `ai_config apply codex`)
+# Principle: never pin model names or cap reasoning effort; prune dead skill paths; reduce noisy office plugins.
+
+[overlay]
+unset_keys = [
+  "model",
+  "model_reasoning_effort",
+  "agents.default_subagent_model",
+  "agents.default_subagent_reasoning_effort",
+]
+prune_dead_skill_paths = true
+
+[set.features]
+multi_agent = true
+
+[set.plugins]
+"spreadsheets@openai-primary-runtime" = false
+"presentations@openai-primary-runtime" = false
+"documents@openai-primary-runtime" = false
+"template-creator@openai-primary-runtime" = false
