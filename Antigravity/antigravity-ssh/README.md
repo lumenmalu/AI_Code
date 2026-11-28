@@ -1,140 +1,98 @@
-# Antigravity (agy) 多主机远程开发管理工具
+# antigravity-ssh：用 Antigravity CLI（agy）开发远程电脑上的代码
 
-通过 SSHFS 将多台远程电脑的不同目录挂载到本地，在本地运行 **Antigravity CLI (`agy`)** 编辑远程代码。
-**远程电脑不需要安装 Antigravity，只需要开启 SSH 服务。**
+`./remote-antigravity.sh` 先把远程项目挂载到本地 `~/remote/<主机>/<项目>`，再在这个目录里启动 `agy`。agy 直接读写挂载点里的文件；编译、测试、git 通过 `ssh` 在远程执行。远程电脑不用装任何 AI 工具。原理和安全机制见[仓库 README](../../README.md)，配置字段见 [hosts.d](../../hosts.d/README.md)。
 
-本方案仿照 `claude-ssh` / `codex-ssh` 实现，并针对 Antigravity (`agy`) 做了适配（使用 `GEMINI.md` 标记段，支持 `--dangerously-skip-permissions` 与额外参数，完全共享挂载点与 SSH 免密别名）。
-
-## 方案原理
-
-```text
-本地电脑
-┌──────────────────────────────────────────────────────────┐
-│  remote-antigravity.sh (多主机管理器)                     │
-│                                                           │
-│  hosts.d/nvidia-57-100.conf ─> SSHFS ─> Nvidia (192.168.57.100) │
-│  hosts.d/10.17.18.33.conf   ─> SSHFS ─> Nvidia (10.17.18.33)    │
-│                                                           │
-│  Antigravity (agy) ─> 本地挂载点 ─> 编辑远程文件           │
-│                    └─> ssh 别名  ─> 执行远程命令           │
-└──────────────────────────────────────────────────────────┘
-```
-
-- **文件编辑**：Antigravity 通过 SSHFS 直接读写远程文件（透明同步）
-- **命令执行**：Antigravity 通过 SSH 在远程执行编译、测试等命令（通过 `GEMINI.md` 告知）
-- **多主机**：每台远程电脑一个独立配置文件，互不干扰
-- **远程零安装**：远程电脑只需 SSH 服务
-
-## 目录结构
-
-```text
-antigravity-ssh/
-├── remote-antigravity.sh   # 主脚本(多主机管理入口)
-├── GEMINI-template.md      # GEMINI.md 模板(自动填充)
-├── README.md               # 本文档
-└── hosts.d/                # 主机配置目录
-    ├── README.md           # 配置说明
-    ├── nvidia-57-100.conf  # 192.168.57.100 (复用别名 nvidia-57-100)
-    ├── 10.17.18.33.conf    # 无线 Nvidia, 复用 Host 10.17.18.33
-    └── ...                 # 每台主机一个 .conf 文件
-```
-
-## 前置条件
-
-本地电脑需要：
+## 1. 第一次使用
 
 ```bash
-sudo apt update
-sudo apt install sshfs
-sudo modprobe fuse          # 若 /dev/fuse 不存在
+sudo apt install sshfs jq
+cd ~/lumenma_code/AI_Code/Antigravity/antigravity-ssh
+
+./remote-antigravity.sh list
+./remote-antigravity.sh check nvidia-57-100     # SSH 免密、ControlMaster、项目目录、挂载、sshfs 版本
+./remote-antigravity.sh setup-ssh nvidia-57-100 # check 提示没有免密别名时
+./remote-antigravity.sh cm-setup nvidia-57-100  # check 提示未启用 ControlMaster 时
 ```
 
-验证：
+主机配置 `hosts.d/` 由三个工具共用。
+
+## 2. 日常开发
 
 ```bash
-sshfs --version
-ls /dev/fuse
-agy --help                  # Antigravity CLI 已安装
+./remote-antigravity.sh open nvidia-57-100                   # 默认项目
+./remote-antigravity.sh open nvidia-57-100:atom_robot_test   # 指定项目
+./remote-antigravity.sh a nvidia-57-100                      # a / agy / antigravity 是 open 的简写
+./remote-antigravity.sh umount nvidia-57-100                 # 结束后卸载
 ```
 
-远程电脑只需要：开启 SSH 服务（`sudo apt install openssh-server && sudo systemctl enable --now ssh`）。
+## 3. 开发说明（和 Claude、Codex 的区别）
 
-## 快速开始
+agy 没有在启动参数里注入说明的机制，所以开发说明写在项目根目录的 `GEMINI.md` 里，具体做法：
 
-### 日常使用（推荐一键）
+- 只更新 `<!-- >>> remote-antigravity-ssh >>>` 和对应结束标记之间的内容，文件里其他内容原样保留；
+- 把 `/GEMINI.md` 加入远程仓库的 `.git/info/exclude`，不会被提交；
+- **`GEMINI.md` 已被项目 git 跟踪时，不写入**，只给出警告。这时 agy 读不到最新的说明，会照旧内容行事。
+
+项目和团队规则不写在 `GEMINI.md` 里，而是放在项目根 `AGENTS.md`（三个 AI 共用）。agy 会原生读取 `AGENTS.md`：2026-11-28 实测，agy 1.5.18 能读到。`nvidia-57-100:atom_robot_test` 已经按这种方式整理：`GEMINI.md` 移出了版本控制，由本工具生成。
 
 ```bash
-cd /home/luchuang/lumenma_code/AI_Code/Antigravity/antigravity-ssh
-
-./remote-antigravity.sh open nvidia-57-100           # 编辑 192.168.57.100 上的 atom_robot_test
-./remote-antigravity.sh open nvidia-57-100 -y        # 同上,跳过权限询问(更流畅)
-./remote-antigravity.sh check nvidia-57-100          # 诊断 SSH/目录/挂载
-./remote-antigravity.sh umount nvidia-57-100         # 用完后卸载
-
-./remote-antigravity.sh open 10.17.18.33             # 编辑 10.17.18.33 上的 atom_robot_test
-./remote-antigravity.sh open 10.17.18.33 -y          # 同上,跳过权限询问
-./remote-antigravity.sh check 10.17.18.33            # 诊断 SSH/目录/挂载
-./remote-antigravity.sh umount 10.17.18.33           # 用完后卸载
+./remote-antigravity.sh gen-md nvidia-57-100:atom_robot_test   # 只更新 GEMINI.md,不启动
 ```
 
-### 分步使用
+## 3.5 长任务
+
+- **长任务**：预计超过 2 分钟的编译、测试，agy 会按注入的写法放到远程后台（日志 `/tmp/ai-jobs/<名>.log`，退出码在 `.rc`）并轮询，以退出码为准。想自己查看：`ssh nvidia-57-100 'tail -f /tmp/ai-jobs/*.log'`。
+
+## 4. 会被拦下的命令
+
+门禁在 `ssh`、`git` 这一层，对 agy 同样有效：
+
+- **真机动作命令**：ssh 到任何真机主机时，`ros2 launch/run`、`topic pub`、`service call`、`bag play`、`cansend`、写串口或 GPIO、`kill`、`systemctl`、`reboot`、`sudo` 等一律拒绝（exit 126）。
+- **整仓库写操作**：`git checkout/reset/stash/clean`、全仓库格式化。
+  - 远程还有其他 AI 会话时，直接拒绝。
+  - 否则列出改动清单，由你确认后才放行。
+- **ROBOT=yes 的主机**：
+  - 拒绝 `open -y`；
+  - conf 的 `AGY_EXTRA_ARGS` 里不能写 `--dangerously-skip-permissions` 或 `--mode auto`，否则启动前报配置错误。
+
+## 5. 额外参数与不支持的功能
 
 ```bash
-./remote-antigravity.sh mount nvidia-57-100          # 挂载远程目录
-./remote-antigravity.sh gen-gemini-md nvidia-57-100  # 生成 GEMINI.md
-./remote-antigravity.sh agy nvidia-57-100            # 启动(未挂载会自动挂载)
-./remote-antigravity.sh ssh nvidia-57-100            # 进入远程项目目录 shell
-./remote-antigravity.sh status                       # 查看所有主机状态
+# hosts.d/<主机>.conf
+AGY_EXTRA_ARGS="--model <模型名>"   # 原样附加到 agy 启动参数
 ```
 
-### 添加新主机
+不支持 sync 模式和 `--rewrite`，这两项都依赖 Claude 的 hook。
+
+## 5.5 查看历史对话
+
+关掉终端后，对话还在本机（提示词在 `~/.gemini/antigravity-cli/history.jsonl`，完整对话在 `conversations/*.db`；保留期限未查到官方说明）。
 
 ```bash
-./remote-antigravity.sh add robot2
-./remote-antigravity.sh setup-ssh robot2             # 若未复用已有 SSH 别名
+# 在本工具目录下执行(与上文各节一致)
+../../tools/ai-history.sh agy               # 1. 列出最近对话: 时间、对话 ID、项目、首条提示词、恢复命令
+../../tools/ai-history.sh agy -k 关键词     #    按关键词找(agy 只在提示词里找);-n 30 列更多
 ```
-
-## 命令速查
-
-| 命令 | 缩写 | 说明 |
-|------|------|------|
-| `open <别名> [-y]` | `o` | **一键**：挂载 + 生成 `GEMINI.md` + 启动 `agy` |
-| `check [别名]` | `ck` / `doctor` | 诊断 SSH / 远程目录 / 挂载 / 指令文件 |
-| `list` | `ls` | 列出所有主机 |
-| `add <别名>` | - | 交互式添加主机 |
-| `mount <别名>` | `m` | 挂载远程目录 |
-| `umount <别名>` | `u` | 卸载 |
-| `agy <别名> [-y]` | `a` / `antigravity` / `c` | 启动 `agy`（未挂载自动挂载；`-y` 跳过权限） |
-| `ssh <别名>` | - | 进入远程项目目录的交互 shell |
-| `status [别名]` | `st` | 查看状态 |
-| `gen-gemini-md <别名>` | - | 生成 `GEMINI.md`（标记段幂等更新，不覆盖用户内容） |
-| `remove <别名>` | `rm` | 删除主机配置 |
-| `setup-ssh <别名>` | - | SSH 免密登录 |
-| `mount-all` | - | 挂载全部 |
-| `umount-all` | - | 卸载全部 |
-| `help` | - | 帮助 |
-
-## 与 claude-ssh / codex-ssh 共享挂载点
-
-三套工具对同一台机器**共享同一个本地挂载点** `~/remote/<别名>/` 与同一个 SSH 免密别名：
-
-- **挂载一次共用**：任一工具 `mount` 后，其余工具自动复用。
-- **指令文件共存**：
-  - Antigravity 读 `GEMINI.md`（标记段 `<!-- >>> remote-antigravity-ssh >>>`）
-  - Claude Code 读 `CLAUDE.local.md`（标记段 `<!-- >>> remote-claude-ssh >>>`）
-  - Codex CLI 读 `AGENTS.md`（标记段 `<!-- >>> remote-codex-ssh >>>`）
 
 ```bash
-# 1. 挂载一次
-./remote-antigravity.sh mount nvidia-57-100
-
-# 2. 分别生成指令文件（共存互不干扰）
-./remote-antigravity.sh gen-gemini-md nvidia-57-100
-../../Claude/claude-ssh/remote-claude.sh gen-claude-md nvidia-57-100
-../../Codex/codex-ssh/remote-codex.sh gen-agents nvidia-57-100
-
-# 3. 不同终端分别启动
-./remote-antigravity.sh agy nvidia-57-100 -y
+# 2. 复制第 1 步给出的恢复命令执行,在工具里往上翻看完整历史,也可以接着对话
+./remote-antigravity.sh open nvidia-57-100:atom_robot_test -- -r <对话ID>
 ```
 
-> ⚠️ **卸载需协调**：任一方 `umount` 后，所有工具都不可访问该目录，需重新 `mount`。
+| 想做的事 | 命令 |
+|---|---|
+| 接着最近一次 | `./remote-antigravity.sh open <目标> -- --continue` |
+| 打开指定对话 | `./remote-antigravity.sh open <目标> -- -r <对话ID>`（ID 从 `tools/ai-history.sh agy` 获得） |
+
+- **一定要通过 `open … --` 恢复**：直接在挂载目录里运行 `agy` 的恢复命令，会话没有命令门禁和开发说明。
+- **会话列表按目录区分**：要用同一个 `主机:项目` 打开，才能看到这个项目的历史。
+- **保存成文本**：agy 没有导出命令；对话存在 `~/.gemini/antigravity-cli/conversations/<对话ID>.db`，需要留档就复制这个文件。
+
+## 6. 常见问题
+
+| 现象 | 处理 |
+|---|---|
+| 启动时警告 `GEMINI.md 已被项目 git 跟踪` | 见第 3 节 |
+| `open` 提示没有免密 ssh 别名 | `./remote-antigravity.sh setup-ssh <主机>` |
+| 挂载卡住 | 重新 `open` 会自动恢复，或者 `umount <主机> --force` |
+| 查看远程上的 AI 会话 | `./remote-antigravity.sh sessions nvidia-57-100` |

@@ -1,249 +1,107 @@
-# Codex 多主机远程开发管理工具
+# codex-ssh：用 Codex 开发远程电脑上的代码
 
-通过 SSHFS 将多台远程电脑的不同目录挂载到本地,在本地运行 Codex 编辑远程代码。
-远程电脑不需要安装 Codex,只需要开启 SSH 服务。
+`./remote-codex.sh` 先把远程项目挂载到本地 `~/remote/<主机>/<项目>`，再在这个目录里启动 `codex`。Codex 直接读写挂载点里的文件；编译、测试、git 通过 `ssh` 在远程执行。远程电脑不用装任何 AI 工具。原理和安全机制见[仓库 README](../../README.md)，配置字段见 [hosts.d](../../hosts.d/README.md)。
 
-## 方案原理
-
-```text
-本地电脑
-┌──────────────────────────────────────────────────┐
-│  remote-codex.sh (多主机管理器)                   │
-│                                                   │
-│  hosts.d/10.17.18.33.conf ──> SSHFS ──> Nvidia (10.17.18.33) │
-│  hosts.d/nvidia-57-100.conf ─> SSHFS ──> Nvidia (192.168.57.100) │
-│  hosts.d/gpu-box.conf ─> SSHFS ──> GPU 服务器      │
-│                                                   │
-│  Codex CLI ──> 本地挂载点 ──> 编辑远程文件         │
-│            └─> ssh 别名  ──> 执行远程命令          │
-└──────────────────────────────────────────────────┘
-```
-
-- 文件编辑: Codex 通过 SSHFS 直接读写远程文件
-- 命令执行: Codex 通过 SSH 在远程执行编译、测试等命令(通过 AGENTS.md 配置)
-- 多主机: 每台远程电脑一个独立配置文件,互不干扰
-
-## 目录结构
-
-```text
-codex-ssh/
-├── remote-codex.sh        # 主脚本(多主机管理入口)
-├── AGENTS-template.md     # AGENTS.md 模板(自动填充)
-├── README.md              # 本文档
-└── hosts.d/               # 主机配置目录
-    ├── README.md          # 配置说明
-    ├── 10.17.18.33.conf  # 无线 Nvidia，复用 Host 10.17.18.33
-    ├── nvidia-57-100.conf # 192.168.57.100(复用别名 nvidia-57-100)
-    └── ...                # 每台主机一个 .conf 文件
-```
-
-## 快速开始
-
-### 第一步: 安装 sshfs
+## 1. 第一次使用
 
 ```bash
-sudo apt update
-sudo apt install sshfs
-sudo modprobe fuse
-```
+sudo apt install sshfs jq                 # 本机依赖(jq 用于把开发说明编码后传给 Codex)
+cd ~/lumenma_code/AI_Code/Codex/codex-ssh
 
-验证:
-
-```bash
-sshfs --version
-ls /dev/fuse
-```
-
-### 第二步: 添加第一台主机
-
-```bash
-cd ~/Documents/AI_Code/Codex/codex-ssh
-./remote-codex.sh add robot2
-```
-
-`10.17.18.33` 与 `nvidia-57-100` 已写好，都对应 `nvidia@<IP>:/home/nvidia/Documents/luchuang/atom_robot_test`，并复用同名 SSH 别名。新机器按提示输入用户名、IP、目录；若 `~/.ssh/config` 已有别名，在「复用的 SSH 别名」里填上即可。
-
-也可以直接复制示例配置:
-
-```bash
-cp hosts.d/10.17.18.33.conf hosts.d/robot2.conf
-# 编辑 robot2.conf 修改用户名/IP/目录/挂载点/SSH 别名
-```
-
-### 第三步: 设置 SSH 免密登录(推荐)
-
-```bash
-./remote-codex.sh setup-ssh robot2
-```
-
-该命令会自动:
-
-1. 若 conf 里的 `SSH_ALIAS` 已在 `~/.ssh/config` 中，直接复用，不再生成密钥
-2. 否则生成独立密钥 `~/.ssh/codex_<别名>_key`，把公钥复制到远程（需要输入一次远程密码），并写入 `~/.ssh/config`
-
-`10.17.18.33` 与 `nvidia-57-100` 已复用同名 SSH 别名，这一步可以跳过。设置后可直接 `ssh 10.17.18.33` 连接。
-
-### 第四步: 日常使用
-
-```bash
-./remote-codex.sh mount 10.17.18.33      # 挂载远程目录
-./remote-codex.sh gen-agents 10.17.18.33 # 生成 AGENTS.md(远程命令执行说明)
-./remote-codex.sh codex 10.17.18.33      # 启动 Codex 编辑远程代码
-./remote-codex.sh status                  # 查看所有主机状态
-./remote-codex.sh status 10.17.18.33
-./remote-codex.sh umount 10.17.18.33     # 用完后卸载
-```
-
-另一台主机同样操作，把别名换成 `nvidia-57-100`：
-
-```bash
-./remote-codex.sh mount nvidia-57-100
-./remote-codex.sh gen-agents nvidia-57-100
-./remote-codex.sh codex nvidia-57-100
-./remote-codex.sh umount nvidia-57-100
-```
-
-
-
-## 命令速查
-
-| 命令 | 缩写 | 说明 |
-|------|------|------|
-| `list` | `ls` | 列出所有主机 |
-| `add <别名>` | - | 交互式添加主机 |
-| `mount <别名>` | `m` | 挂载远程目录 |
-| `umount <别名>` | `u` | 卸载 |
-| `codex <别名>` | `c` | 启动 Codex |
-| `status [别名]` | `st` | 查看状态 |
-| `gen-agents <别名>` | - | 生成 AGENTS.md |
-| `remove <别名>` | `rm` | 删除主机配置 |
-| `setup-ssh <别名>` | - | SSH 免密登录 |
-| `mount-all` | - | 挂载全部 |
-| `umount-all` | - | 卸载全部 |
-| `help` | - | 帮助 |
-
-## 多主机典型场景
-
-两台已配置的 Nvidia，同一远程目录 `atom_robot_test`：
-
-```bash
-# 查看所有主机状态
 ./remote-codex.sh list
-
-# 一次挂载全部
-./remote-codex.sh mount-all
-
-# 分别编辑不同主机的代码
-./remote-codex.sh codex 10.17.18.33
-./remote-codex.sh codex nvidia-57-100
-
-# 用完后一次卸载
-./remote-codex.sh umount-all
+./remote-codex.sh check nvidia-57-100     # SSH 免密、ControlMaster、项目目录、挂载、sshfs 版本
+./remote-codex.sh setup-ssh nvidia-57-100 # check 提示没有免密别名时
+./remote-codex.sh cm-setup nvidia-57-100  # check 提示未启用 ControlMaster 时
 ```
 
-## 配置字段说明
+主机配置 `hosts.d/` 由三个工具共用。用 Claude 或 agy 配好的主机，这里可以直接用。
 
-每个 `hosts.d/<别名>.conf` 文件包含:
+## 2. 日常开发
 
 ```bash
-REMOTE_USER="用户名"              # SSH 用户名(必填)
-REMOTE_HOST="IP或域名"            # 远程地址(必填)
-SSH_PORT="22"                     # SSH 端口(可选,默认22)
-REMOTE_DIR="/远程/项目/路径"      # 远程项目目录(必填,绝对路径)
-LOCAL_MOUNT="$HOME/remote/别名"  # 本地挂载点(必填,每台不同;与 claude-ssh 共享)
-SSH_ALIAS="10.17.18.33"        # 复用已有 SSH 别名(可选,留空则使用文件名别名)
-SANDBOX_MODE="danger-full-access" # 沙箱模式(可选;远程 ssh 需要完全访问)
+./remote-codex.sh open nvidia-57-100                     # 默认项目
+./remote-codex.sh open nvidia-57-100:atom_robot_test     # 指定项目
+./remote-codex.sh codex nvidia-57-100                    # codex 是 open 的简写
+./remote-codex.sh umount nvidia-57-100                   # 结束后卸载(有进程在用时拒绝)
 ```
 
-沙箱模式:
+`open` 会用下面这些参数启动 Codex：
 
-- `workspace-write`: 只允许写入工作目录(推荐)
-- `danger-full-access`: 完全访问(需要 SSH 执行远程命令时用)
+| 参数 | 作用 |
+|---|---|
+| `-c developer_instructions="…"` | 注入开发说明：命令在远程执行、在远程搜索、真机安全规则。不写 `AGENTS.md` |
+| `--sandbox workspace-write` | 只能写挂载点。conf 的 `SANDBOX_MODE` 可改为 `read-only`；ROBOT=yes 的主机禁止 `danger-full-access` |
+| `-c sandbox_workspace_write.network_access=true` | 沙箱默认禁网，不放开就无法 ssh。由 conf 的 `CODEX_NETWORK="yes"` 控制 |
 
-## 远程命令执行
+会话里让 Codex 编译、测试、搜索，它会用 `ssh nvidia-57-100 "cd <远程目录> && …"` 在远程执行。
 
-Codex 在远程执行编译、测试等命令前,需要生成 AGENTS.md:
+## 3. 和 Claude、agy 同时开发
 
 ```bash
-./remote-codex.sh mount robot1
-./remote-codex.sh gen-agents robot1
+./remote-codex.sh open nvidia-57-100:atom_robot_test                 # 终端 A: Codex
+../../Claude/claude-ssh/remote-claude.sh open nvidia-57-100:ros_ws   # 终端 B: Claude 改另一个项目
+./remote-codex.sh sessions nvidia-57-100                             # 远程上有哪些 AI 会话
 ```
 
-生成后,Codex 会知道通过 `ssh robot1 "cd <远程目录> && <命令>"` 执行远程命令。
-
-> `gen-agents` 采用**标记段**写入 AGENTS.md（`<!-- >>> remote-codex-ssh >>>` … `<!-- <<< remote-codex-ssh <<<`），重复运行只更新标记段，**保留你在 AGENTS.md 中写的其他内容**（含项目自定义规则），不会覆盖。
-
-如果 Codex 沙箱阻止了 SSH 网络访问,将配置文件中的沙箱模式改为:
+同一个项目可以多个 AI 同时开，它们共用同一个挂载点。但不要让它们改同一个文件；要在同一仓库里并行开发，用 worktree 分开：
 
 ```bash
-SANDBOX_MODE="danger-full-access"
+./remote-codex.sh worktree nvidia-57-100:atom_robot_test codex-feat   # 远程新建 worktree 和分支 wt/codex-feat
+./remote-codex.sh open nvidia-57-100:codex-feat
 ```
 
-## 与 claude-ssh 共享挂载点（同时使用 Codex 和 Claude）
+## 3.5 项目规则与长任务
 
-本方案与 `claude-ssh` **共享同一个本地挂载点** `~/remote/<别名>/`，可同时对同一远程目录使用 Codex 和 Claude。
+- **项目规则**：Codex 原生读取项目根的 `AGENTS.md`（三个 AI 共用的项目规则）。开发说明经 `developer_instructions` 注入，两者不冲突；冲突时，真机安全以更严的一方为准，其余以 `AGENTS.md` 为准。
+- **长任务**：预计超过 2 分钟的编译、测试，Codex 会按注入的写法放到远程后台（日志 `/tmp/ai-jobs/<名>.log`，退出码在 `.rc`）并轮询，以退出码为准。想自己查看：`ssh nvidia-57-100 'tail -f /tmp/ai-jobs/*.log'`。
 
-- **挂载一次共用**：两者 `LOCAL_MOUNT` 都指向 `~/remote/<别名>/`，SSHFS 一个挂载点只能挂一次，用任一工具 `mount` 即可，另一工具自动复用。
-- **指令文件共存**：Codex 读 `AGENTS.md`、Claude 读 `CLAUDE.md`，共存互不干扰。详见 `claude-ssh/README.md`。
+## 4. 会被拦下的命令
 
-同时使用：
+门禁在 `ssh`、`git` 这一层，不依赖 Codex 本身，所以对 Codex 一样有效：
+
+- **真机动作命令**：ssh 到任何真机主机时，`ros2 launch/run`、`topic pub`、`service call`、`bag play`、`cansend`、写串口或 GPIO、`kill`、`systemctl`、`reboot`、`sudo` 等一律拒绝（exit 126）。经 `bash -s` 或 heredoc 从 stdin 传入的脚本也会被检查。
+- **整仓库写操作**：`git checkout/reset/stash/clean`、全仓库格式化，挂载点里的本地 git 也算在内。
+  - 远程还有其他 AI 会话在开发时，直接拒绝。
+  - 否则会列出改动清单，你同意后 Codex 才能加 `RC_CONFIRM=<令牌>` 重跑。
+- **ROBOT=yes 的主机**：拒绝 `open -y`（Codex 的 `--dangerously-bypass-approvals-and-sandbox`）。
+
+## 5. 不支持的功能
+
+- **sync 模式**：依赖 Claude 的 PostToolUse hook 在每次编辑后推送，Codex 没有对应机制，`open` 会直接拒绝。
+- **`--rewrite`**：依赖 Claude 的 PreToolUse hook。conf 里写的 `REWRITE_BASH=yes` 对 Codex 不起作用。
+
+## 5.5 查看历史对话
+
+关掉终端后，对话还在本机（`~/.codex/sessions/` 下，不自动删除）。
 
 ```bash
-./remote-codex.sh  mount 10.17.18.33         # 挂载一次(claude 也可挂,共用)
-./remote-codex.sh  gen-agents     10.17.18.33 # AGENTS.md(给 Codex)
-./remote-claude.sh gen-claude-md 10.17.18.33 # CLAUDE.local.md(给 Claude)
-./remote-codex.sh  codex  10.17.18.33        # 终端 A: Codex
-./remote-claude.sh claude 10.17.18.33        # 终端 B: Claude Code
+# 在本工具目录下执行(与上文各节一致)
+../../tools/ai-history.sh codex               # 1. 列出最近对话: 时间、对话 ID、项目、首条提示词、恢复命令
+../../tools/ai-history.sh codex -k 关键词     #    按关键词找(提示词、回复、命令输出都算);-n 30 列更多
 ```
-
-> ⚠️ 卸载需协调：任一方 `umount` 后两者都不可访问。同时编辑同一文件可能冲突。
-
-## 常见问题
-
-### /dev/fuse: No such file or directory
 
 ```bash
-sudo modprobe fuse
-sudo apt install fuse3
+# 2. 复制第 1 步给出的恢复命令执行,在工具里往上翻看完整历史,也可以接着对话
+./remote-codex.sh open nvidia-57-100:atom_robot_test -- resume <对话ID>
 ```
 
-### fusermount: failed to open mountpoint
+| 想做的事 | 命令 |
+|---|---|
+| 从列表里选 | `./remote-codex.sh open <目标> -- resume`（看不到时加 `--all`） |
+| 接着最近一次 | `./remote-codex.sh open <目标> -- resume --last` |
+| 打开指定对话 | `./remote-codex.sh open <目标> -- resume <对话ID>` |
 
-```bash
-sudo usermod -aG fuse $USER
-# 然后重新登录
-```
+- **一定要通过 `open … --` 恢复**：直接在挂载目录里运行 `codex` 的恢复命令，会话没有命令门禁和开发说明。
+- **会话列表按目录区分**：要用同一个 `主机:项目` 打开，才能看到这个项目的历史。
+- **保存成文本**：Codex 没有导出命令；在会话里用 `/rollout` 查看记录文件的路径，复制到 `~/ai-logs/export/` 即可。
 
-### 挂载后文件操作很慢
+## 6. 常见问题
 
-SSHFS 适合编辑代码,不适合大量文件操作。搜索文件建议用 `rg` 直接搜索本地挂载点。
-
-### SSHFS 断连后无法操作
-
-```bash
-./remote-codex.sh umount robot1   # 先强制卸载
-./remote-codex.sh mount robot1    # 重新挂载
-```
-
-### 挂载失败排查
-
-```bash
-# 1. 测试 SSH 连接
-ssh 10.17.18.33
-
-# 2. 测试远程目录是否存在
-ssh 10.17.18.33 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
-
-# 3. 查看状态
-./remote-codex.sh status 10.17.18.33
-```
-
-## 与 VS Code Remote 的区别
-
-| 特性 | VS Code Remote SSH | 本方案(SSHFS + Codex) |
-|------|-------------------|----------------------|
-| 远程安装 | 需要 VS Code Server | 不需要(仅 SSH) |
-| 文件编辑 | 远程 | 通过 SSHFS 本地透传 |
-| 命令执行 | 远程 | 通过 SSH(需 AGENTS.md) |
-| 多主机管理 | 配置较繁琐 | hosts.d 一键管理 |
-| 延迟 | 低 | 稍高(网络文件系统) |
+| 现象 | 处理 |
+|---|---|
+| `bwrap: setting up uid map: Permission denied` | Ubuntu 24.04 开启了 `kernel.apparmor_restrict_unprivileged_userns=1`，Codex 的沙箱起不来。可以给 Codex 配 AppArmor profile，或者由你权衡后执行 `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`（会降低整机隔离） |
+| Codex 无法 ssh | 确认 conf 里 `CODEX_NETWORK="yes"`、`SANDBOX_MODE="workspace-write"` |
+| `open` 提示没有免密 ssh 别名 | `./remote-codex.sh setup-ssh <主机>` |
+| 提示 `AGENTS.md 含旧版工具写入的标记段` | 项目仓库里提交了旧的工具说明段。注入的新说明会优先；建议在仓库里删掉这一段 |
+| 想看这次注入的开发说明 | `./remote-codex.sh gen-md nvidia-57-100` |
+| 审计日志里没有 Codex 的记录 | 正常：workspace-write 沙箱不允许写 `~/.cache/remote-ai/audit` |

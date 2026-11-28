@@ -1,300 +1,167 @@
-# Claude Code 多主机远程开发管理工具
+# claude-ssh：用 Claude Code 开发远程电脑上的代码
 
-通过 SSHFS 将多台远程电脑的不同目录挂载到本地，在本地运行 Claude Code 编辑远程代码。
-**远程电脑不需要安装 Claude，只需要开启 SSH 服务。**
+`./remote-claude.sh` 先把远程项目挂载到本地 `~/remote/<主机>/<项目>`，再在这个目录里启动 `claude`。Claude 直接读写挂载点里的文件；编译、测试、git 通过 `ssh` 在远程执行。远程电脑不用装任何 AI 工具。原理和安全机制见[仓库 README](../../README.md)，配置字段见 [hosts.d](../../hosts.d/README.md)。
 
-本方案仿照 `codex-ssh` 实现，并针对 Claude Code 做了适配（用 `CLAUDE.md` 替代 `AGENTS.md`，支持复用已有 SSH 免密别名）。
-
-## 方案原理
-
-```text
-本地电脑
-┌──────────────────────────────────────────────────┐
-│  remote-claude.sh (多主机管理器)                  │
-│                                                   │
-│  hosts.d/10.17.18.33.conf ──> SSHFS ─> Nvidia (10.17.18.33)  │
-│  hosts.d/nvidia-57-100.conf ─> SSHFS ─> Nvidia (192.168.57.100) │
-│                                                   │
-│  Claude Code ─> 本地挂载点 ─> 编辑远程文件         │
-│             └─> ssh 别名   ─> 执行远程命令          │
-└──────────────────────────────────────────────────┘
-```
-
-- **文件编辑**：Claude 通过 SSHFS 直接读写远程文件（透明同步）
-- **命令执行**：Claude 通过 SSH 在远程执行编译、测试等命令（通过 `CLAUDE.md` 告知）
-- **多主机**：每台远程电脑一个独立配置文件，互不干扰
-- **远程零安装**：远程电脑只需 SSH 服务
-
-## 目录结构
-
-```text
-claude-ssh/
-├── remote-claude.sh        # 主脚本(多主机管理入口)
-├── CLAUDE-template.md      # CLAUDE.md 模板(自动填充)
-├── README.md               # 本文档
-└── hosts.d/                # 主机配置目录
-    ├── README.md           # 配置说明
-    ├── 10.17.18.33.conf   # 无线 Nvidia，复用 Host 10.17.18.33
-    ├── nvidia-57-100.conf  # 192.168.57.100(复用别名 nvidia-57-100)
-    └── ...                 # 每台主机一个 .conf 文件
-```
-
-## 前置条件
-
-本地电脑需要：
+## 1. 第一次使用
 
 ```bash
-sudo apt update
-sudo apt install sshfs
-sudo modprobe fuse          # 若 /dev/fuse 不存在
+sudo apt install sshfs jq                 # 本机依赖
+cd ~/lumenma_code/AI_Code/Claude/claude-ssh
+
+./remote-claude.sh list                   # 查看已配置的主机/项目
+./remote-claude.sh check nvidia-57-100    # 诊断: SSH 免密、ControlMaster、项目目录、挂载、sshfs 版本
 ```
 
-验证：
+`check` 有报错时：
+
+| 提示 | 处理 |
+|---|---|
+| 没有免密别名 | `./remote-claude.sh setup-ssh nvidia-57-100`，生成密钥并写入带 ControlMaster 的 ssh 别名 |
+| 未启用 ControlMaster | `./remote-claude.sh cm-setup nvidia-57-100`，会先备份 `~/.ssh/config` |
+| sshfs < 3.7.6 | `../../tools/install-sshfs.sh`（需要先 `sudo apt install libfuse3-dev meson ninja-build`） |
+| 项目目录不存在 | 检查 `hosts.d/<主机>.conf` 中 `PROJECTS` 的路径 |
+
+新增一台主机：
 
 ```bash
-sshfs --version
-ls /dev/fuse
-claude --version            # Claude Code 已安装
+./remote-claude.sh add robot3                          # 交互填写用户、地址、项目目录,生成 hosts.d/robot3.conf
+./remote-claude.sh setup-ssh robot3                    # 免密 + 连接复用
+./remote-claude.sh add-project robot3 ros_ws /home/nvidia/ros2_ws/src   # 再加一个项目目录
 ```
 
-远程电脑只需要：开启 SSH 服务（sudo apt install openssh-server && sudo systemctl enable --now ssh）。
-
-## 快速开始
-
-### 第一步: 添加主机
-
-交互式添加（推荐）：
+## 2. 日常开发
 
 ```bash
-cd /path/to/AI_Code/Claude/claude-ssh
-./remote-claude.sh add robot2
+./remote-claude.sh open nvidia-57-100                     # 默认项目
+./remote-claude.sh open nvidia-57-100:atom_robot_test     # 指定项目(主机:项目)
+./remote-claude.sh c nvidia-57-100                        # c / claude 是 open 的简写
 ```
 
-按提示输入用户名、IP、远程目录、本地挂载点。若 `~/.ssh/config` 已有别名，在「复用的 SSH 别名」里填上即可。
+`open` 依次完成以下几步：
+1. 挂载项目目录。已挂载就复用；挂载失效时会先卸载再重挂。
+2. 建立命令门禁。
+3. 生成开发说明，用 `--append-system-prompt-file` 注入给 Claude，不写任何项目文件。
+4. 在挂载点里启动 `claude`。
 
-也可以直接复制现有配置：
+启动信息里会显示目标、模式、门禁和开发说明的送达方式。
+
+在会话里可以直接对 Claude 说：
+- “编译一下”：Claude 会执行 `ssh nvidia-57-100 "cd <远程目录> && colcon build …"`；
+- “搜一下哪里用了 X”：在远程执行 `rg`，比经 sshfs 在本地扫全仓库快 100 倍；
+- 读、改文件：直接操作挂载点里的路径。
+
+结束后：
 
 ```bash
-cp hosts.d/10.17.18.33.conf hosts.d/robot2.conf
-# 编辑 robot2.conf 修改 IP/目录/挂载点/SSH 别名
+./remote-claude.sh umount nvidia-57-100       # 卸载该主机全部项目;有进程在用时拒绝,确认后可加 --force
+./remote-claude.sh status nvidia-57-100       # 查看挂载状态
 ```
 
-### 第二步: 设置 SSH 免密登录(新机器需要)
+## 3. 多项目、多 AI 同时开发
 
 ```bash
-./remote-claude.sh setup-ssh robot2
+./remote-claude.sh open nvidia-57-100:atom_robot_test      # 终端 A
+./remote-claude.sh open nvidia-57-100:ros_ws               # 终端 B,另一个项目
+../../Codex/codex-ssh/remote-codex.sh open nvidia-57-100   # 终端 C,Codex 和 Claude 共用同一个挂载
+./remote-claude.sh sessions nvidia-57-100                  # 查看远程上有哪些 AI 会话在开发
 ```
 
-该命令会自动：
+- 你自己也可以同时在远程直接改代码。Claude 每次修改前都会重新读文件，发现内容和预期不一致就停下来报告。
+- 两个 AI 不要改**同一个文件**。要在同一仓库里并行开发，用 worktree 分开：
+  ```bash
+  ./remote-claude.sh worktree nvidia-57-100:atom_robot_test feat-x   # 远程新建 worktree 和分支 wt/feat-x,并登记为项目 feat-x
+  ./remote-claude.sh open nvidia-57-100:feat-x
+  ```
 
-1. 生成独立密钥 `~/.ssh/claude_robot2_key`
-2. 将公钥复制到远程（需要输入一次远程密码）
-3. 在 `~/.ssh/config` 中添加别名 `claude_robot2`
+## 3.5 项目规则与长任务
 
-> **复用已有免密（免配置）**：如果 `~/.ssh/config` 里已有该机器，只需在 conf 里设 `SSH_ALIAS`（如 `10.17.18.33`），即可跳过本步。本仓库的 `10.17.18.33.conf` 与 `nvidia-57-100.conf` 已这样配置，Claude 与 Codex 共用这些别名。
+- **项目规则**：写在项目根 `AGENTS.md`，三个 AI 共用。Claude 通过项目根 `CLAUDE.md` 里的一行 `@AGENTS.md` 读取。新增团队规定时只改 `AGENTS.md`，不要写进 `CLAUDE.md` 或 `CLAUDE.local.md`。详见[仓库 README](../../README.md#项目规则多个-ai-共用一份-agentsmd)。
+- **长任务**：预计超过 2 分钟的编译、测试，Claude 会按注入的写法放到远程后台（日志 `/tmp/ai-jobs/<名>.log`，退出码在 `.rc`）并轮询，以退出码为准。想自己查看：`ssh nvidia-57-100 'tail -f /tmp/ai-jobs/*.log'`。
 
-### 第三步: 日常使用
+## 4. 会被拦下的命令（真机安全）
 
-推荐一键（自动挂载 + 生成 `CLAUDE.local.md` + 启动）：
+`ROBOT="yes"` 的主机（默认就是）有以下限制：
+
+- **禁止跳过权限**：`open -y` 会被拒绝。
+- **真机动作命令**：Claude 执行 `ros2 launch/run`、`topic pub`、`service call`、`bag play`、`cansend`、写串口或 GPIO、`kill`、`systemctl`、`reboot`、`sudo` 这类命令时，会被拦下（exit 126）。Claude 会把完整命令写出来，交给你在自己的终端执行。
+- **整仓库写操作**：`git checkout/reset/stash/clean`、全仓库格式化会先被拦下。
+  - 远程还有其他 AI 会话在开发时，直接拒绝。
+  - 否则 Claude 会把门禁列出的改动清单给你看。你同意后，它才会按提示加 `RC_CONFIRM=<令牌>` 重跑。
+
+## 5. 可选：Bash 自动改写（`--rewrite`）
+
+Claude 有时会忘记加 `ssh`，命令就会在本地（错误的机器）上执行。打开 `--rewrite` 后，没包 ssh 的命令会自动改写到远程执行：
 
 ```bash
-cd /home/luchuang/lumenma_code/AI_Code/Claude/claude-ssh
-./remote-claude.sh open 10.17.18.33            # 编辑 10.17.18.33 上的 atom_robot_test
-./remote-claude.sh open 10.17.18.33 -y         # 同上,跳过权限询问(更流畅)
-./remote-claude.sh check 10.17.18.33           # 诊断 SSH/目录/挂载
-./remote-claude.sh umount 10.17.18.33          # 用完后卸载
-
-./remote-claude.sh open nvidia-57-100           # 编辑 192.168.57.100 上的 atom_robot_test
-./remote-claude.sh open nvidia-57-100 -y        # 同上,跳过权限询问(更流畅)
-./remote-claude.sh check nvidia-57-100          # 诊断 SSH/目录/挂载
-./remote-claude.sh umount nvidia-57-100         # 用完后卸载
+./remote-claude.sh open nvidia-57-100 --rewrite
+# 常开: 在 hosts.d/nvidia-57-100.conf 里写 REWRITE_BASH="yes"(只对 Claude 生效)
 ```
 
-分步使用：
+| Claude 执行的命令 | 实际执行 |
+|---|---|
+| `hostname && pwd` | `ssh nvidia-57-100 'cd <远程目录> && hostname && pwd'` |
+| `cat ~/remote/nvidia-57-100/atom_robot_test/a.cpp` | 本地挂载路径换成远程路径后在远程执行 |
+| `ssh …`、`RC_CONFIRM=… ssh …`、`timeout 600 ssh …` | 不改写 |
+| `LOCAL=1 <命令>` | 不改写，在本地执行 |
+
+2026-11-28 在真机上验证过：`hostname` 返回远程主机名 `kitt15-116`；`RC_CONFIRM=x ssh … 'echo ok'` 没有被包两层，正常输出 `ok`。
+
+## 6. 可选：sync 模式（只有你和一个 Claude 在改这个项目时）
+
+sshfs 模式下读写和搜索都要走网络。sync 模式在本地放一份完整副本，Claude 在本地读写和搜索，速度和本地仓库一样；每次编辑后自动用 rsync 推送到远程，编译仍在远程进行。**不要在多人或多 AI 同时改同一个项目时用**：远程上别人的改动会被覆盖。
 
 ```bash
-./remote-claude.sh mount 10.17.18.33           # 挂载远程目录
-./remote-claude.sh gen-claude-md 10.17.18.33   # 生成 CLAUDE.local.md
-./remote-claude.sh claude 10.17.18.33          # 启动(未挂载会自动挂载)
-./remote-claude.sh ssh 10.17.18.33             # 进入远程项目目录 shell
-./remote-claude.sh status                       # 查看所有主机状态
+# 1) hosts.d/nvidia-57-100.conf 里按项目开启
+PROJECT_MODES=([atom_robot_test]=sync)
+
+# 2) 第一次: 远程 -> 本地 ~/remote-src/nvidia-57-100/atom_robot_test
+./remote-claude.sh pull nvidia-57-100:atom_robot_test
+
+# 3) 日常: 启动前会先预览推送;如果会删除远程文件,会先问你
+./remote-claude.sh open nvidia-57-100:atom_robot_test
+
+# 手动操作
+./remote-claude.sh sync nvidia-57-100:atom_robot_test --dry-run        # 只预览
+./remote-claude.sh sync nvidia-57-100:atom_robot_test                  # 推送;会删除远程文件时拒绝并列出
+./remote-claude.sh sync nvidia-57-100:atom_robot_test --allow-delete   # 你确认后才用
+```
+
+- **不推送的目录**：`build/ install/ log/ .git` 不推送，远程的这几个目录也不会被删除。
+- **推送失败时**：Claude 会收到“远程是旧代码”的提示，不会在旧代码上编译。
+- **会删除远程文件时**：远程有、本地没有的文件（例如远程录的包），自动推送会**拒绝并列出这些文件**。Claude 会把决定交给你，你选择保留，或者用 `--allow-delete` 删除。2026-11-28 真机验证过：放到远程的临时文件被列出且保留，那次修改没有推送。
+
+## 6.5 查看历史对话
+
+关掉终端后，对话还在本机（`~/.claude/projects/` 下，按默认设置 30 天后自动删除，要长期保留就导出）。
+
+```bash
+# 在本工具目录下执行(与上文各节一致)
+../../tools/ai-history.sh claude               # 1. 列出最近对话: 时间、对话 ID、项目、首条提示词、恢复命令
+../../tools/ai-history.sh claude -k 关键词     #    按关键词找(提示词、回复、命令输出都算);-n 30 列更多
 ```
 
 ```bash
-# 双工具使用(挂载一次,两个指令文件,分别启动)
-./remote-claude.sh mount 10.17.18.33
-./remote-claude.sh gen-claude-md 10.17.18.33   # CLAUDE.local.md
-./remote-codex.sh  gen-agents     10.17.18.33  # AGENTS.md
-./remote-claude.sh claude 10.17.18.33          # 终端 A
-./remote-codex.sh  codex  10.17.18.33          # 终端 B
+# 2. 复制第 1 步给出的恢复命令执行,在工具里往上翻看完整历史,也可以接着对话
+./remote-claude.sh open nvidia-57-100:atom_robot_test -- --resume <对话ID>
 ```
 
-## 命令速查
+| 想做的事 | 命令 |
+|---|---|
+| 从列表里选 | `./remote-claude.sh open <目标> -- --resume` |
+| 接着最近一次 | `./remote-claude.sh open <目标> -- --continue` |
+| 打开指定对话 | `./remote-claude.sh open <目标> -- --resume <对话ID>` |
 
-| 命令 | 缩写 | 说明 |
-|------|------|------|
-| `open <别名> [-y]` | `o` | **一键**：挂载 + 生成说明 + 启动 Claude |
-| `check [别名]` | `ck` | 诊断 SSH / 远程目录 / 挂载 / 指令文件 |
-| `list` | `ls` | 列出所有主机 |
-| `add <别名>` | - | 交互式添加主机 |
-| `mount <别名>` | `m` | 挂载远程目录 |
-| `umount <别名>` | `u` | 卸载 |
-| `claude <别名> [-y]` | `c` | 启动 Claude（未挂载自动挂载；-y 跳过权限） |
-| `ssh <别名>` | - | 进入远程项目目录的交互 shell |
-| `status [别名]` | `st` | 查看状态 |
-| `gen-claude-md <别名>` | - | 生成 CLAUDE.local.md（不覆盖项目 CLAUDE.md） |
-| `remove <别名>` | `rm` | 删除主机配置 |
-| `setup-ssh <别名>` | - | SSH 免密登录 |
-| `mount-all` | - | 挂载全部 |
-| `umount-all` | - | 卸载全部 |
-| `help` | - | 帮助 |
+- **一定要通过 `open … --` 恢复**：直接在挂载目录里运行 `claude` 的恢复命令，会话没有命令门禁和开发说明。
+- **会话列表按目录区分**：要用同一个 `主机:项目` 打开，才能看到这个项目的历史。
+- **保存成文本**：在会话里输入 `/export ~/ai-logs/export/<日期>-<主题>.md`，导出到 `~/.claude` 以外的目录。
 
-## 多主机典型场景
+## 7. 常见问题
 
-两台已配置的 Nvidia，同一远程目录 `atom_robot_test`：
-
-```bash
-# 查看所有主机状态
-./remote-claude.sh list
-
-# 一次挂载全部
-./remote-claude.sh mount-all
-
-# 分别编辑不同主机的代码
-./remote-claude.sh claude 10.17.18.33
-./remote-claude.sh claude nvidia-57-100
-
-# 用完后一次卸载
-./remote-claude.sh umount-all
-```
-
-## 配置字段说明
-
-每个 `hosts.d/<别名>.conf` 文件包含：
-
-```bash
-REMOTE_USER="用户名"                  # SSH 用户名(必填)
-REMOTE_HOST="IP或域名"                # 远程地址(必填)
-SSH_PORT="22"                         # SSH 端口(可选,默认22)
-REMOTE_DIR="/远程/项目/路径"          # 远程项目目录(必填,绝对路径)
-LOCAL_MOUNT="$HOME/remote/别名" # 本地挂载点(必填,每台不同;与 codex-ssh 共享)
-SSH_ALIAS="10.17.18.33"             # 复用已有 SSH 别名(可选,留空则生成 claude_别名)
-SKIP_PERMISSIONS="no"                 # 权限模式(可选,no=询问/yes=跳过)
-```
-
-### SSH 别名策略（关键）
-
-| 场景 | 配置 | 效果 |
-|------|------|------|
-| 复用已有免密 | `SSH_ALIAS="10.17.18.33"` | 直接用，无需 setup-ssh |
-| 本工具独立免密 | `SSH_ALIAS=""` + `setup-ssh` | 生成 `claude_<别名>` 别名与密钥 |
-| 用密码登录 | `SSH_ALIAS=""`，不 setup-ssh | 挂载时输密码（不推荐，SSHFS 体验差） |
-
-### 权限模式
-
-- `SKIP_PERMISSIONS="no"`（默认）：Claude 执行每条命令前询问，更安全
-- `SKIP_PERMISSIONS="yes"`：跳过所有权限检查（`--dangerously-skip-permissions`），适合受信任的局域网机器，体验更流畅
-- 也可启动时临时加 `-y`：`./remote-claude.sh claude robot1 -y`
-
-## 远程命令执行原理
-
-Claude Code 启动时会自动加载工作目录下的 `CLAUDE.md` 与 `CLAUDE.local.md`。`gen-claude-md` 把远程开发说明写入 `**CLAUDE.local.md**`（而非 `CLAUDE.md`），明确告诉 Claude：
-
-1. 文件操作直接在本地进行（通过 SSHFS 同步）
-2. 所有命令必须用 `ssh <别名> "cd <远程目录> && <命令>"` 包裹
-3. 远程路径与本地路径的区分
-
-### 为什么不覆盖 CLAUDE.md
-
-你的项目 `CLAUDE.md`（手写或 `/init` 生成的项目规则）**永远不会被本工具改动**，远程开发说明单独写在 `CLAUDE.local.md`：
-
-| 文件 | 用途 | 来源 |
-|------|------|------|
-| `CLAUDE.md` | 项目规则（架构、构建、规范） | `/init` 生成 / 手写 / 团队共享，进 git |
-| `CLAUDE.local.md` | 远程开发说明（SSHFS + SSH 命令） | 本工具 `gen-claude-md` 生成，项目本地，通常不进 git |
-
-Claude Code 会自动合并加载两者。`gen-claude-md` 用**标记段**（`<!-- >>> remote-claude-ssh >>>` … `<!-- <<< remote-claude-ssh <<<`）管理 `CLAUDE.local.md` 中属于本工具的部分，重复运行只更新标记段，绝不覆盖标记段之外你写的内容。
-
-## 与 codex-ssh 共享挂载点（同时使用 Claude 和 Codex）
-
-本方案与 `codex-ssh` **共享同一个本地挂载点** `~/remote/<别名>/`，可同时对同一台远程电脑、同一远程目录使用 Claude 和 Codex，互不干扰。
-
-- **挂载点共享**：两者 `LOCAL_MOUNT` 都指向 `~/remote/<别名>/`。SSHFS 一个挂载点只能挂一次，因此**挂载一次即可共用**——用任一工具的 `mount`，另一工具检测到已挂载会自动复用，不会重复挂载。
-- **指令文件共存**：Claude 读 `CLAUDE.md`、Codex 读 `AGENTS.md`，两个文件可同时存在于挂载点，互不干扰。
-- **远程命令共用同一 SSH 别名**：均通过 `ssh <别名> "cd <远程目录> && <命令>"` 执行。
-
-同时使用流程：
-
-```bash
-# 1. 挂载一次(用 claude 或 codex 任一即可,二者挂载点相同)
-./remote-claude.sh mount 10.17.18.33
-
-# 2. 生成两个指令文件(各自生成,共存于同一挂载点)
-./remote-claude.sh gen-claude-md 10.17.18.33   # 生成 CLAUDE.local.md(给 Claude)
-./remote-codex.sh  gen-agents     10.17.18.33  # 生成 AGENTS.md(给 Codex)
-
-# 3. 不同终端分别启动,可同时运行
-./remote-claude.sh claude 10.17.18.33          # 终端 A: Claude Code
-./remote-codex.sh  codex  10.17.18.33          # 终端 B: Codex
-```
-
-> ⚠️ **卸载需协调**：任一方 `umount` 后，两个工具都不可访问该目录，需重新 `mount`。
-> ⚠️ 同时编辑同一文件可能冲突，建议两个工具分工不同文件，或先后编辑。
-
-## 常见问题
-
-### /dev/fuse: No such file or directory
-
-```bash
-sudo modprobe fuse
-sudo apt install fuse3
-```
-
-### fusermount: failed to open mountpoint
-
-```bash
-sudo usermod -aG fuse $USER
-# 然后重新登录
-```
-
-### 挂载后文件操作很慢
-
-SSHFS 适合编辑代码，不适合大量文件操作。搜索文件建议用 `rg` / Grep 直接搜索本地挂载点。
-
-### SSHFS 断连后无法操作
-
-```bash
-./remote-claude.sh umount 10.17.18.33  # 先强制卸载
-./remote-claude.sh mount 10.17.18.33   # 重新挂载
-```
-
-### 挂载失败排查
-
-```bash
-# 1. 测试 SSH 连接(远程需在线)
-ssh 10.17.18.33               # 或 ssh claude_<别名> / ssh 用户@IP
-
-# 2. 测试远程目录是否存在
-ssh 10.17.18.33 "ls -d /home/nvidia/Documents/luchuang/atom_robot_test"
-
-# 3. 查看状态
-./remote-claude.sh status 10.17.18.33
-```
-
-### Claude 执行命令时报错或卡住
-
-- 确认已运行 `gen-claude-md`（或 `open`）生成了 `CLAUDE.local.md`
-- 若权限询问频繁，用 `-y` 或设 `SKIP_PERMISSIONS="yes"`
-- 确认 SSH 免密可用：`ssh <别名> echo ok` 应无需密码即返回
-
-## 与 VS Code Remote / codex-ssh 的区别
-
-| 特性 | VS Code Remote SSH | codex-ssh | 本方案(claude-ssh) |
-|------|-------------------|-----------|-------------------|
-| 远程安装 | 需要 VS Code Server | 不需要(仅 SSH) | 不需要(仅 SSH) |
-| 本地 AI 工具 | - | Codex CLI | Claude Code |
-| 指令文件 | - | AGENTS.md | CLAUDE.md |
-| 文件编辑 | 远程 | SSHFS 本地透传 | SSHFS 本地透传 |
-| 命令执行 | 远程 | SSH(需 AGENTS.md) | SSH(需 CLAUDE.md) |
-| 多主机管理 | 配置较繁琐 | hosts.d 一键管理 | hosts.d 一键管理 |
-| 复用免密 | - | ✅ SSH_ALIAS | ✅ SSH_ALIAS |
+| 现象 | 处理 |
+|---|---|
+| `open` 提示没有免密 ssh 别名 | `./remote-claude.sh setup-ssh <主机>` |
+| 挂载卡住、`ls` 不动 | 重新 `open`/`mount` 会自动恢复，或者 `umount <主机> --force` |
+| 启动时提示 `CLAUDE.local.md 含旧版工具写入的标记段` | 项目仓库里提交了旧的工具说明段。注入的新说明会优先，不影响使用；建议在仓库里删掉 `<!-- >>> remote-claude-ssh >>>` 那一段 |
+| 想看这次给 Claude 的开发说明 | `./remote-claude.sh gen-md nvidia-57-100` |
+| 远程挂着的会话太多、有残留 | `./remote-claude.sh sessions nvidia-57-100 --prune` |
+| 查看被拦下或经你确认放行的命令 | `~/.cache/remote-ai/audit/audit.log` |
