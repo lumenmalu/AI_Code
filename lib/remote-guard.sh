@@ -106,9 +106,16 @@ parse_ssh_args() {
     return 0
 }
 
-# 用本条命令的全部参数解析 hostname: -o HostName=…、-F <配置> 等选项会改变真实连接目标
-SSH_ARGV=()
-resolve_hostname() { "$G_REAL_SSH" -G "${SSH_ARGV[@]}" 2>/dev/null </dev/null | awk '$1=="hostname"{print $2; exit}'; }
+# 用本条命令的全部参数求出生效配置(ssh -G): -o HostName=…、-F <配置> 等选项会改变真实连接目标与远程命令。
+# 只执行一次(须在主 shell 中先调用 ssh_g_load,命令替换里的子 shell 只读缓存)。失败时 SSH_G 为空。
+SSH_ARGV=() SSH_G="" SSH_G_LOADED=0
+ssh_g_load() {
+    (( SSH_G_LOADED )) && return 0
+    SSH_G="$("$G_REAL_SSH" -G "${SSH_ARGV[@]}" 2>/dev/null </dev/null)" || SSH_G=""
+    SSH_G_LOADED=1
+}
+ssh_g_field() { awk -v k="$1" '$1==k{sub(/^[^ ]+ /, ""); print; exit}' <<<"$SSH_G"; }
+resolve_hostname() { ssh_g_load; ssh_g_field hostname; }
 
 # 名字解析出的 IP(/etc/hosts、DNS);解析失败输出空
 resolve_ips() { getent ahosts -- "$1" 2>/dev/null | awk '{print $1}' | sort -u; }
@@ -282,9 +289,6 @@ ${changes}  执行后上述改动可能被丢弃或覆盖。
 
 # ---------------------------------------------------------------------------
 if [[ "$kind" == git ]]; then
-    # 先做廉价的文本匹配;只有命中整仓库写规则才去解析目标仓库
-    check_rules "$G_REPO_RULES" "$cmdline" || exec "$G_REAL_GIT" "$@"
-    hit="$RULE_HIT"
     [[ "$G_MODE" == sshfs ]] || exec "$G_REAL_GIT" "$@"
     # 子命令之前的全局选项交给 git rev-parse,解析出真正的目标仓库(-C、--git-dir、--work-tree、GIT_DIR 等)
     gopts=(); i=0; args=("$@")
@@ -296,6 +300,24 @@ if [[ "$kind" == git ]]; then
             *) break ;;
         esac
     done
+    # 别名(alias.co=checkout、alias.wipe=!git reset --hard)按展开后的文本一并检查;git 不允许别名覆盖内置命令,
+    # 所以只有非内置子命令才可能是别名。查询失败视为无别名(与 git 自身行为一致)。
+    text="$cmdline"
+    sub="${args[i]:-}"
+    case "$sub" in
+        ""|*[!A-Za-z0-9_.-]*) ;;
+        # 高频内置命令不会是别名,省一次 git config(sshfs 上要读远程 .git/config)
+        status|diff|log|show|add|commit|branch|fetch|push|grep|ls-files|rev-parse|blame|describe|tag|remote|config|\
+        shortlog|cat-file|ls-tree|for-each-ref|show-ref|symbolic-ref|merge-base|rev-list|worktree|stash|checkout|switch|\
+        restore|reset|clean|rebase|merge|pull|am|cherry-pick|revert|rm|mv|apply|read-tree|checkout-index|init|clone) ;;
+        *)
+            alias_val="$("$G_REAL_GIT" "${gopts[@]}" config --get "alias.${sub}" 2>/dev/null)" || alias_val=""
+            if [[ "$alias_val" == '!'* ]]; then text+=$'\n'"${alias_val#!} ${args[*]:i+1}"
+            elif [[ -n "$alias_val" ]]; then text+=$'\n'"git ${alias_val} ${args[*]:i+1}"; fi ;;
+    esac
+    # 先做廉价的文本匹配;只有命中整仓库写规则才去解析目标仓库
+    check_rules "$G_REPO_RULES" "$text" || exec "$G_REAL_GIT" "$@"
+    hit="$RULE_HIT"
     top="$("$G_REAL_GIT" "${gopts[@]}" rev-parse --show-toplevel 2>/dev/null)" || top=""
     gd="$("$G_REAL_GIT" "${gopts[@]}" rev-parse --absolute-git-dir 2>/dev/null)" || gd=""
     lm_real="$(readlink -f "$G_LMOUNT" 2>/dev/null || echo "$G_LMOUNT")"
@@ -313,6 +335,10 @@ fi
 parse_ssh_args "$@"
 [[ $NO_EXEC -eq 1 ]] && exec "$G_REAL_SSH" "$@"
 SSH_ARGV=("$@")
+ssh_g_load
+# RemoteCommand 也可能来自 -F <配置> 或 ~/.ssh/config: 以 ssh -G 的生效值为准(与 -o 给出的合并检查)
+cfg_rc="$(ssh_g_field remotecommand)"
+[[ -n "$cfg_rc" && "$cfg_rc" != none && "$cfg_rc" != "$REMOTE_OPT_CMD" ]] && REMOTE_OPT_CMD+="${REMOTE_OPT_CMD:+$'\n'}${cfg_rc}"
 
 robot=0; is_robot_dest && robot=1
 text="$cmdline"

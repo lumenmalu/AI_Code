@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# remote-codex.sh - 多主机、多项目远程 Codex 开发入口(逻辑在 ../../lib/remote-common.sh)
-#
-# 用法见 ./remote-codex.sh help
+# lib/adapters/codex.sh - OpenAI Codex 远程开发适配器(逻辑在 ../remote-common.sh)
+# 推荐通过统一入口调用: ./bin/ai_remote codex <子命令...>
 
+# shellcheck disable=SC2034  # 下面的 TOOL_* / INSTR_* / SCRIPT_NAME 由 source 的 lib/remote-common.sh 读取
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -15,10 +15,10 @@ TOOL_GEN_CMDS="gen-agents"
 INSTR_FILE="AGENTS.md"
 INSTR_MARKER="remote-codex-ssh"
 TOOL_INSTR="inject"          # 开发说明经 -c developer_instructions 注入,不写项目文件
-SCRIPT_NAME="$0"
+SCRIPT_NAME="${AI_REMOTE_SCRIPT_NAME:-$0}"
 
-# shellcheck source=../../lib/remote-common.sh
-source "${SCRIPT_DIR}/../../lib/remote-common.sh"
+# shellcheck source=../remote-common.sh
+source "${SCRIPT_DIR}/../remote-common.sh"
 
 tool_build_args() {
     local skip="$1"
@@ -33,6 +33,8 @@ tool_build_args() {
     fi
     # SANDBOX_MODE 已在 load_host_config 校验(ROBOT=yes 禁止 danger-full-access)
     TOOL_ARGS+=(--sandbox "$SANDBOX_MODE")
+    # 真机主机钉 on-request,覆盖全局 approval_policy(如 never);透传 -a 一律拒绝
+    [[ "$ROBOT" == yes ]] && TOOL_ARGS+=(-a on-request)
     # workspace-write 默认禁网,ssh 远程执行会被挡住
     if [[ "$SANDBOX_MODE" == workspace-write && "$CODEX_NETWORK" == yes ]]; then
         TOOL_ARGS+=(-c sandbox_workspace_write.network_access=true)

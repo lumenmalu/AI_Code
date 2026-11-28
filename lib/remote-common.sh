@@ -70,6 +70,7 @@ reset_host_vars() {
     REMOTE_USER="" REMOTE_HOST="" SSH_PORT="22" SSH_ALIAS=""
     REMOTE_DIR="" LOCAL_MOUNT="" DEFAULT_PROJECT=""
     SKIP_PERMISSIONS="no" ROBOT="yes"
+    # shellcheck disable=SC2034  # CODEX_NETWORK 由 lib/adapters/codex.sh 的 tool_build_args 读取
     SANDBOX_MODE="workspace-write" CODEX_NETWORK="yes" AGY_EXTRA_ARGS=""
     MODE="sshfs" REWRITE_BASH="no" REWRITE_LOCAL_REGEX=""
     PROJECTS=() DENY_REGEX_EXTRA=() SSHFS_EXTRA_OPTS=() SYNC_EXCLUDES=()
@@ -79,6 +80,23 @@ reset_host_vars() {
 
 # load_host_config <host>  校验失败返回 1(fail closed,不做任何远程动作)
 # conf 是会被 source 的 bash 代码,只放可信内容。
+# 项目登记数据文件: add-project / worktree 写入,每行 "名称=远程绝对路径",# 注释;只逐行读取,从不 source
+projects_file() { printf '%s/%s.projects' "$CONF_DIR" "$1"; }
+
+# remove_line_exact <文件> <整行内容>: 删除与整行完全相同的行。同目录临时文件 + 原子替换,保留权限;软链写到目标文件。
+# 返回 0 已删除 1 没有该行 2 失败(原文件不变)
+remove_line_exact() {
+    local f; f="$(readlink -f "$1")" || return 2
+    grep -qxF -- "$2" "$f" 2>/dev/null || return 1
+    local tmp rc=0
+    tmp="$(mktemp "${f}.XXXXXX")" || return 2
+    grep -vxF -- "$2" "$f" > "$tmp" || rc=$?
+    if (( rc > 1 )) || ! chmod --reference="$f" "$tmp" || ! mv -f "$tmp" "$f"; then
+        rm -f "$tmp"; return 2
+    fi
+    return 0
+}
+
 load_host_config() {
     local host="$1"
     [[ "$host" =~ $NAME_RE ]] || { msg_err "主机名非法: '${host}'"; return 1; }
@@ -107,30 +125,50 @@ load_host_config() {
         danger-full-access) [[ "$ROBOT" == yes ]] && err+=("ROBOT=yes 的主机禁止 SANDBOX_MODE=danger-full-access(真机安全,fail closed)") ;;
         *) err+=("SANDBOX_MODE 非法: ${SANDBOX_MODE}") ;;
     esac
+    # ROBOT=no 需要跳过权限时用 SKIP_PERMISSIONS=yes,不在这里拦
     if [[ "$ROBOT" == yes && -n "$AGY_EXTRA_ARGS" ]]; then
         local -a ax; read -r -a ax <<<"$AGY_EXTRA_ARGS"
-        local t prev=""
-        for t in "${ax[@]}"; do
-            case "$t" in
-                --dangerously-skip-permissions*|--yolo*|--mode=auto) err+=("ROBOT=yes 的主机禁止 AGY_EXTRA_ARGS 中的跳过权限参数: ${t}") ;;
-                auto) [[ "$prev" == --mode ]] && err+=("ROBOT=yes 的主机禁止 AGY_EXTRA_ARGS 中的跳过权限参数: --mode auto") ;;
-            esac
-            prev="$t"
-        done
+        local bad_arg
+        bad_arg="$(cli_arg_violation agy yes "${ax[@]}")" && \
+            err+=("ROBOT=yes 的主机禁止 AGY_EXTRA_ARGS 中跳过权限或弱于人工确认的参数: ${bad_arg}")
     fi
 
-    local e name dir
-    if (( ${#PROJECTS[@]} > 0 )); then
-        for e in "${PROJECTS[@]}"; do
-            if [[ "$e" != *=* ]]; then err+=("PROJECTS 项缺少 '=': '${e}'"); continue; fi
+    # 项目来源: conf 中的 PROJECTS(含旧版本追加的 PROJECTS+= 行)+ 数据文件 <主机>.projects(逐行读取,不 source)
+    local -a entries=() origins=()
+    local e name dir where i
+    for e in "${PROJECTS[@]}"; do entries+=("$e"); origins+=("${conf##*/}"); done
+    local pf; pf="$(projects_file "$host")"
+    if [[ -e "$pf" ]]; then
+        if [[ ! -r "$pf" ]]; then
+            err+=("项目登记文件不可读: ${pf}")
+        elif (( ${#PROJECTS[@]} == 0 )) && [[ -n "$REMOTE_DIR" ]]; then
+            err+=("旧格式配置(REMOTE_DIR)不能与 ${pf##*/} 同时使用,请先改为 PROJECTS 数组")
+        else
+            local line n=0
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                n=$((n + 1))
+                [[ -z "${line//[[:space:]]/}" || "$line" =~ ^[[:space:]]*# ]] && continue
+                entries+=("$line") origins+=("${pf##*/}:${n}")
+            done < "$pf"
+        fi
+    fi
+    if (( ${#entries[@]} > 0 )); then
+        for i in "${!entries[@]}"; do
+            e="${entries[i]}" where="(${origins[i]})"
+            if [[ "$e" != *=* ]]; then err+=("项目登记缺少 '=': '${e}' ${where}"); continue; fi
             name="${e%%=*}" dir="${e#*=}"
-            [[ "$name" =~ $NAME_RE ]] || { err+=("项目名非法: '${name}'"); continue; }
-            [[ "$dir" == /* ]] || { err+=("项目 ${name} 的目录必须是绝对路径: '${dir}'"); continue; }
-            [[ "$dir" != *$'\n'* ]] || { err+=("项目 ${name} 的目录含换行"); continue; }
+            [[ "$name" =~ $NAME_RE ]] || { err+=("项目名非法: '${name}' ${where}"); continue; }
+            [[ "$dir" == /* ]] || { err+=("项目 ${name} 的目录必须是绝对路径: '${dir}' ${where}"); continue; }
+            [[ "$dir" != *$'\n'* ]] || { err+=("项目 ${name} 的目录含换行 ${where}"); continue; }
+            [[ "/${dir}/" != */../* && "/${dir}/" != */./* ]] || { err+=("项目 ${name} 的目录不能含 . 或 .. : '${dir}' ${where}"); continue; }
             if (( ${#PROJ_NAMES[@]} > 0 )) && printf '%s\n' "${PROJ_NAMES[@]}" | grep -qxF -- "$name"; then
-                err+=("项目名重复: ${name}"); continue
+                err+=("项目名重复: ${name} ${where}"); continue
             fi
-            local pm="${PROJECT_MODES[$name]:-$MODE}"
+            local pm="${PROJECT_MODES[$name]:-$MODE}" d="${dir%/}"
+            # sync 推送带 --delete: 目标过宽(根、一级目录、家目录)时一次误操作会删掉远程大量文件
+            if [[ "$pm" == sync && ( -z "$d" || "$d" =~ ^/[^/]+$ || "$d" =~ ^/home/[^/]+$ ) ]]; then
+                err+=("项目 ${name} 为 sync 模式,远程目录过宽: '${dir}'(须是具体项目目录,如 /home/<用户>/ws/src/<项目>) ${where}"); continue
+            fi
             PROJ_NAMES+=("$name") PROJ_DIRS+=("${dir%/}") PROJ_MODES+=("$pm")
             if [[ "$pm" == sync ]]; then
                 PROJ_MOUNTS+=("${SRC_BASE}/${host}/${name}")
@@ -207,12 +245,14 @@ load_target() {
 
 # 判断 ssh 配置(含 Include / 多名 Host 行)是否对该名字有专门配置:
 # 与一个必然不存在的名字的 `ssh -G` 结果比较,剔除 host/hostname 两行后不同即有专门配置。
+# 与一个不存在的探针名比较 ssh -G 输出。通配 Host * 里的 %C/%h 等 token 会让任何名字的输出都不同:
+# ControlPath 两侧都钉成 none(%C 是哈希,无法归一化),其余值中出现的名字本身替换为占位符。
 has_ssh_host() {
-    local h="${1:-}" a b
+    local h="${1:-}" probe=remote-ai-nonexistent-probe a b
     [[ -n "$h" ]] || return 1
-    a="$(ssh -G -- "$h" 2>/dev/null </dev/null | grep -vE '^(host|hostname) ')" || return 1
-    b="$(ssh -G -- remote-ai-nonexistent-probe 2>/dev/null </dev/null | grep -vE '^(host|hostname) ')" || return 1
-    [[ "$a" != "$b" ]]
+    a="$(ssh -G -o ControlPath=none -- "$h" 2>/dev/null </dev/null | grep -vE '^(host|hostname) ')" || return 1
+    b="$(ssh -G -o ControlPath=none -- "$probe" 2>/dev/null </dev/null | grep -vE '^(host|hostname) ')" || return 1
+    [[ "${a//"$h"/@H@}" != "${b//"$probe"/@H@}" ]]
 }
 
 # 解析连接目标: SSH_ALIAS > 同名 Host > 历史生成的 <tool>_<host> 别名 > user@host(需密码)
@@ -333,6 +373,33 @@ probe_remote_dir() {
     return 1
 }
 
+# mount_users <挂载点>: 使用该挂载的本机进程 pid(空格分隔);fuser 在失效 FUSE 上可能卡住,限时 5 s
+mount_users() { timeout 5 fuser -m "$1" 2>/dev/null | tr -s ' ' ' ' | sed 's/^ *//;s/ *$//' || true; }
+
+show_mount_users() {
+    # shellcheck disable=SC2086
+    ps -o pid=,comm=,args= -p ${1// /,} 2>/dev/null | cut -c1-120 | sed 's/^/    /' >&2 || true
+}
+
+# unmount_stale <挂载点> [--force]: 失效(stat 超时/ENOTCONN)的挂载懒卸载。
+# stat 超时也可能只是链路慢(无线),所以仍有进程使用时不带 --force 拒绝,避免把别的会话的 cwd 卸掉。
+# 懒卸载后仍在挂载表中则失败: 继续 ls/mkdir 会在失效 FUSE 上无限阻塞。
+unmount_stale() {
+    local m="$1" force="${2:-}" pids
+    pids="$(mount_users "$m")"
+    if [[ -n "$pids" && "$force" != --force ]]; then
+        msg_err "${m} 无响应(已失效或链路慢),但仍有进程在用,拒绝卸载。确认这些进程可以中断后: ${SCRIPT_NAME} umount ${HOST_ID}:${PROJECT} --force"
+        show_mount_users "$pids"
+        return 1
+    fi
+    fusermount -uz "$m" 2>/dev/null || true
+    if in_mount_table "$m"; then
+        msg_err "懒卸载失败,${m} 仍在挂载表中(请人工处理: fusermount -uz ${m})"
+        return 1
+    fi
+    return 0
+}
+
 # _do_mount: 在锁内执行,返回码表示结果,不 exit
 _do_mount() {
     local quiet="$1" st=0
@@ -343,10 +410,10 @@ _do_mount() {
     fi
     if [[ $st -eq 2 ]]; then
         msg_warn "${P_MOUNT} 挂载已失效(远端重启或断网),先懒卸载再重挂"
-        fusermount -uz "$P_MOUNT" 2>/dev/null || true
+        unmount_stale "$P_MOUNT" || return 1
     fi
     check_parent_not_mounted "$P_MOUNT" || return 1
-    if [[ -d "$P_MOUNT" ]] && [[ -n "$(ls -A "$P_MOUNT" 2>/dev/null)" ]]; then
+    if [[ -d "$P_MOUNT" ]] && [[ -n "$(timeout 4 ls -A "$P_MOUNT" 2>/dev/null)" ]]; then
         msg_err "挂载点非空且未挂载: ${P_MOUNT}(拒绝覆盖本地文件,请人工检查)"
         return 1
     fi
@@ -408,16 +475,15 @@ umount_selected() {
         return 0
     fi
     if [[ $st -eq 2 ]]; then
-        msg_warn "${P_MOUNT} 已失效,懒卸载"
-        fusermount -uz "$P_MOUNT" 2>/dev/null || true
-        return 0
+        msg_warn "${P_MOUNT} 无响应(已失效或链路慢),懒卸载"
+        unmount_stale "$P_MOUNT" "$force"
+        return
     fi
     local pids
-    pids="$(timeout 5 fuser -m "$P_MOUNT" 2>/dev/null | tr -s ' ' ' ' | sed 's/^ *//;s/ *$//' || true)"
+    pids="$(mount_users "$P_MOUNT")"
     if [[ -n "$pids" && "$force" != "--force" ]]; then
         msg_err "${P_MOUNT} 正被进程使用,拒绝卸载(确认无误可加 --force):"
-        # shellcheck disable=SC2086
-        ps -o pid=,comm=,args= -p ${pids// /,} 2>/dev/null | cut -c1-120 | sed 's/^/    /' >&2 || true
+        show_mount_users "$pids"
         return 1
     fi
     if fusermount -u "$P_MOUNT" 2>/dev/null; then
@@ -856,7 +922,9 @@ guard_session_start() {
     G_SID="${myhost}-${G_MID:0:8}-${TOOL_ID}-$$-$(date +%s)"
     G_SID="${G_SID//[^A-Za-z0-9._-]/_}"
     G_SDIR="${STATE_DIR}/sessions/${G_SID}"
-    mkdir -p "${G_SDIR}/bin" "${STATE_DIR}/audit" && chmod 700 "$G_SDIR" || return 1
+    # 审计日志含完整命令与确认令牌: 目录 700,日志 600(remote-guard 追加时不改权限)
+    mkdir -p "${G_SDIR}/bin" "${STATE_DIR}/audit" && chmod 700 "$G_SDIR" "${STATE_DIR}/audit" || return 1
+    ( umask 077; : >> "${STATE_DIR}/audit/audit.log" ) && chmod 600 "${STATE_DIR}/audit/audit.log" || return 1
     robot_all="$(collect_robot_targets "${G_SDIR}/robot-hosts" "${G_SDIR}/robot.regex")" || { msg_err "生成真机规则失败"; return 1; }
     [[ "$robot_all" == 1 ]] && msg_warn "hosts.d 中有配置无法加载,无法确定哪些主机是真机: 真机规则对所有 ssh 目标生效(fail closed)"
     dest_hn="$(ssh -G -- "$SSH_DEST" 2>/dev/null </dev/null | awk '$1=="hostname"{print $2; exit}')"
@@ -895,6 +963,7 @@ guard_session_start() {
 
 # guard_heartbeat_start: 后台每 RC_HEARTBEAT 秒刷新远程登记;本进程(exec 后即 AI CLI)退出时注销
 guard_heartbeat_start() {
+    # shellcheck disable=SC2155  # rq 是 printf %q,不会失败,没有被掩盖的返回值
     local pid=$$ reg="$RC_REMOTE_REG/$(rq "$G_SID")"
     (
         set +e   # 继承的 set -e 会让 (( )) 为假或 ssh 失败时整个心跳退出,会话永不注销
@@ -915,6 +984,22 @@ guard_heartbeat_start() {
 # 状态: 活跃 | 过期(心跳 >= RC_SESSION_STALE 秒) | 已退出(本机会话且 pid 不存在;本机按 machine-id 判断,
 #       主机名相同的其他机器不算本机) | 格式异常
 # 清理时在远程删除前重新检查心跳,避免误删查询后刚刷新的会话;"已退出"以本机 pid 为准直接删除。
+# remote_session_scan: 远程会话登记,每行 "心跳距今秒数<TAB>会话ID<TAB>远程目录<TAB>工具<TAB>本地主机<TAB>pid<TAB>machine-id"
+remote_session_scan() {
+    rssh "now=\$(date +%s); for f in $RC_REMOTE_REG/*; do m=\$(stat -c %Y \"\$f\" 2>/dev/null) || continue; l=\$(head -1 \"\$f\" 2>/dev/null) || continue; printf '%s\t%s\t%s\n' \$((now - m)) \"\${f##*/}\" \"\$l\"; done; true"
+}
+
+# active_sessions_on <远程目录> <扫描结果>: 列出该目录上心跳未过期的会话(本机会话再按 pid 复核)
+active_sessions_on() {
+    local dir="$1" mymid age sid rdir tool host pid mid _rest
+    mymid="$(rc_machine_id)"
+    while IFS=$'\t' read -r age sid rdir tool host pid mid _rest; do
+        [[ -n "$sid" && "$rdir" == "$dir" && "$age" =~ ^[0-9]+$ ]] && (( age < RC_SESSION_STALE )) || continue
+        [[ -n "$mid" && "$mid" == "$mymid" && "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null && continue
+        printf '    %s 会话 %s(本地主机 %s,pid %s,心跳 %ss 前)\n' "$tool" "$sid" "$host" "$pid" "$age"
+    done <<<"$2"
+}
+
 cmd_sessions() {
     local spec="$1"; shift
     local prune=no a
@@ -924,8 +1009,7 @@ cmd_sessions() {
     parse_target "$spec" || exit 1
     load_host_config "$TGT_HOST" || exit 1
     local out
-    out="$(rssh "now=\$(date +%s); for f in $RC_REMOTE_REG/*; do m=\$(stat -c %Y \"\$f\" 2>/dev/null) || continue; l=\$(head -1 \"\$f\" 2>/dev/null) || continue; printf '%s\t%s\t%s\n' \$((now - m)) \"\${f##*/}\" \"\$l\"; done; true")" \
-        || die "无法读取 ${SSH_DEST} 的会话登记(ssh 失败)"
+    out="$(remote_session_scan)" || die "无法读取 ${SSH_DEST} 的会话登记(ssh 失败)"
     echo -e "${BOLD}=== ${HOST_ID} 的 AI 会话(${SSH_DEST}:${RC_REMOTE_REG//\\/}) ===${NC}"
     if [[ -z "$out" ]]; then msg_info "没有登记的 AI 会话"; return 0; fi
 
@@ -1077,7 +1161,8 @@ cmd_mount_all() {
 cmd_umount_all() {
     local force="${1:-}" h i fail=0
     for h in $(list_host_ids); do
-        load_host_config "$h" || continue
+        # conf 无效时其挂载无法枚举: 计为失败,不能报告"全部已卸载"
+        load_host_config "$h" || { fail=1; continue; }
         for i in "${!PROJ_NAMES[@]}"; do
             select_project "${PROJ_NAMES[$i]}"
             umount_selected "$force" || fail=1
@@ -1101,6 +1186,49 @@ cmd_gen_md() {
     [[ $rc -eq 0 || $rc -eq 3 ]] || exit 1
 }
 
+# ROBOT=yes 时由启动脚本钉死的权限模式(不弱于逐次人工确认),覆盖各工具全局配置中的 auto:
+#   Claude --permission-mode manual(2.1.332 的合法值无 default;manual = 逐次询问)
+#   Codex  -a on-request
+#   agy    --mode accept-edits(agy 只有 accept-edits/auto/plan,没有逐次确认全部操作的模式;编辑自动接受,命令照常询问)
+# 透传或 conf 中只允许同等或更严的模式:
+RC_ROBOT_CLAUDE_MODES="manual default plan"
+RC_ROBOT_AGY_MODES="accept-edits plan"
+
+# cli_arg_violation <工具 claude|codex|agy> <ROBOT yes|no> <参数...>
+#   找到第一个会跳过权限、预先批准工具、关闭 hook、替换门禁/开发说明,或(ROBOT=yes)弱于人工确认的参数:
+#   输出该参数并返回 0;没有返回 1。透传参数(cmd_launch)与 conf 的 AGY_EXTRA_ARGS(load_host_config)共用。
+#   黑名单按 2026-11 的 claude 2.1.332 / codex / agy 1.5.19 --help 整理,CLI 新增同类参数时须补充。
+cli_arg_violation() {
+    local tool="$1" robot="$2" p prev="" val; shift 2
+    for p in "$@"; do
+        val=""
+        case "$p" in
+            # 跳过权限(ROBOT=no 需要时用 -y)
+            *dangerously*|--yolo|--yolo=*|*bypassPermissions*|--full-auto) val="$p" ;;
+            # 预先批准工具 = 对这些工具跳过询问
+            --allowedTools|--allowedTools=*|--allowed-tools|--allowed-tools=*) val="$p" ;;
+            # Claude: --bare 跳过 settings 中的全部 hook(PreToolUse 门禁、sync 推送);再传 --settings 会替换门禁所在的 settings
+            --bare|--settings|--settings=*) [[ "$tool" == claude || "$robot" == yes ]] && val="$p" ;;
+            # Codex: 审批策略、沙箱、profile(可叠加任意配置)、-c 覆盖配置(含注入的开发说明);启动脚本已设置这些值,重复给出 codex 也会报错
+            --ask-for-approval=*|--sandbox=*|--profile|--profile=*|-c=*|--config=*) [[ "$tool" == codex ]] && val="$p" ;;
+            -a|--ask-for-approval|-s|--sandbox|-p) [[ "$tool" == codex ]] && val="$p" ;;
+            # 自动审批类: ROBOT=no 允许(与全局默认的自动模式一致),ROBOT=yes 拒绝
+            --approve-for-me) [[ "$robot" == yes ]] && val="$p" ;;
+            --permission-mode=*) [[ "$robot" == yes && " $RC_ROBOT_CLAUDE_MODES " != *" ${p#*=} "* ]] && val="$p" ;;
+            --mode=*) [[ "$robot" == yes && " $RC_ROBOT_AGY_MODES " != *" ${p#*=} "* ]] && val="$p" ;;
+        esac
+        case "$prev" in
+            --permission-mode) [[ "$robot" == yes && " $RC_ROBOT_CLAUDE_MODES " != *" $p "* ]] && val="$prev $p" ;;
+            --mode) [[ "$robot" == yes && " $RC_ROBOT_AGY_MODES " != *" $p "* ]] && val="$prev $p" ;;
+            # codex 的 -c/--config 带 key=value;claude/agy 的 -c 是 --continue,不带值
+            -c|--config) [[ "$tool" == codex && "$p" == *=* ]] && val="$prev $p" ;;
+        esac
+        [[ -n "$val" ]] && { printf '%s' "$val"; return 0; }
+        prev="$p"
+    done
+    return 1
+}
+
 # 启动本地 AI CLI
 cmd_launch() {
     local spec="$1"; shift
@@ -1116,19 +1244,15 @@ cmd_launch() {
             *) die "未知参数: $a(要传给 ${TOOL_BIN} 的参数放在 -- 之后)" ;;
         esac
     done
-    local p prev=""
-    for p in "${passthru[@]}"; do
-        case "$p" in
-            *dangerously*|--yolo|*bypassPermissions*|--mode=auto) prev=BAD ;;
-            # 再传一个 --settings 会替换门禁 / sync 推送 hook 所在的 settings
-            --settings|--settings=*) prev=BAD ;;
-            auto) [[ "$prev" == --mode ]] && prev=BAD ;;
-        esac
-        [[ "$prev" == BAD ]] && die "不允许经 -- 透传跳过权限或替换门禁的参数: $p(用 -y,且仅 ROBOT=no 的主机)"
-        prev="$p"
-    done
     command -v "$TOOL_BIN" >/dev/null 2>&1 || die "${TOOL_LABEL} (${TOOL_BIN}) 未安装或不在 PATH"
     load_target "$spec" || exit 1
+    local bad_arg
+    if bad_arg="$(cli_arg_violation "$TOOL_ID" "$ROBOT" "${passthru[@]}")"; then
+        if [[ "$ROBOT" == yes ]]; then
+            die "${HOST_ID} 为真机主机(ROBOT=yes),不允许经 -- 透传跳过权限、弱于人工确认、预先批准工具或关闭 hook 的参数: ${bad_arg}"
+        fi
+        die "不允许经 -- 透传跳过权限、预先批准工具、关闭 hook 或替换门禁的参数: ${bad_arg}(ROBOT=no 的主机需要跳过权限时用 -y)"
+    fi
     # 会话门禁的后台心跳与远程查询都是非交互 ssh: 没有免密别名时会在终端弹密码、与 AI CLI 抢键盘
     [[ "$NEED_PASSWORD" -eq 1 ]] && die "${HOST_ID} 没有免密 ssh 别名,无法启动(先运行: ${SCRIPT_NAME} setup-ssh ${HOST_ID})"
 
@@ -1281,11 +1405,20 @@ setup_ssh_key() {
         die "SSH_ALIAS='${SSH_ALIAS}' 在 ssh 配置中不存在;请先在 ~/.ssh/config 添加,或清空 SSH_ALIAS 后重试"
     fi
     local name="remote-ai_${HOST_ID}" key="$HOME/.ssh/remote-ai_${HOST_ID}_ed25519"
-    has_ssh_host "$name" && { msg_info "别名 ${name} 已存在"; return 0; }
+    # 别名已存在不代表公钥已拷上去(上次 ssh-copy-id 可能失败): 先验证免密,不通再补拷公钥
+    local alias_exists=0
+    if has_ssh_host "$name"; then
+        alias_exists=1
+        if ssh -o BatchMode=yes -o ConnectTimeout=8 "$name" true </dev/null >/dev/null 2>&1; then
+            msg_ok "别名 ${name} 已存在且免密可用"; return 0
+        fi
+        msg_warn "别名 ${name} 已存在但免密登录失败,重新复制公钥"
+    fi
     [[ -f "$key" ]] || ssh-keygen -t ed25519 -f "$key" -N "" -q -C "remote-ai ${HOST_ID}"
     msg_info "复制公钥到 ${REMOTE_USER}@${REMOTE_HOST}(需要输入一次远程密码)"
     ssh-copy-id -i "${key}.pub" -p "$SSH_PORT" "${REMOTE_USER}@${REMOTE_HOST}" || \
-        msg_warn "ssh-copy-id 失败,请手动执行: ssh-copy-id -i ${key}.pub -p ${SSH_PORT} ${REMOTE_USER}@${REMOTE_HOST}"
+        die "ssh-copy-id 失败,未写入 ssh 别名。排查后重跑 setup-ssh,或手动执行: ssh-copy-id -i ${key}.pub -p ${SSH_PORT} ${REMOTE_USER}@${REMOTE_HOST}"
+    (( alias_exists )) && { msg_ok "已复制公钥,沿用已有别名 ${name}"; return 0; }
     mkdir -p "$HOME/.ssh"; touch "$RC_SSH_CONFIG"; chmod 600 "$RC_SSH_CONFIG"
     cat >> "$RC_SSH_CONFIG" <<EOF
 
@@ -1362,25 +1495,201 @@ cmd_add_project() {
     load_host_config "$host" || exit 1
     [[ "$name" =~ $NAME_RE && "$dir" == /* ]] || die "名称或路径非法"
     printf '%s\n' "${PROJ_NAMES[@]}" | grep -qxF -- "$name" && die "项目 ${name} 已存在"
-    (( ${#PROJECTS[@]} > 0 )) || die "旧格式配置(REMOTE_DIR)请先改为 PROJECTS 数组,见 hosts.d/README.md"
-    printf 'PROJECTS+=(%q)\n' "${name}=${dir}" >> "${CONF_DIR}/${host}.conf"
-    load_host_config "$host" || die "追加后配置无效,请检查 ${CONF_DIR}/${host}.conf"
+    (( ${#PROJECTS[@]} > 0 )) || [[ -z "$REMOTE_DIR" ]] || die "旧格式配置(REMOTE_DIR)请先改为 PROJECTS 数组,见 hosts.d/README.md"
+    [[ "$dir" != *$'\n'* && "$dir" != *$'\r'* ]] || die "路径不能含换行"
+    local pf; pf="$(projects_file "$host")"
+    # 新建时权限跟随 conf;只追加一行,不改动可执行的 conf
+    if [[ ! -e "$pf" ]]; then
+        : > "$pf" && chmod --reference="${CONF_DIR}/${host}.conf" "$pf" || die "无法创建 ${pf}"
+    fi
+    printf '%s=%s\n' "$name" "$dir" >> "$pf" || die "写入 ${pf} 失败"
+    load_host_config "$host" || die "追加后配置无效,请检查 ${pf}"
     msg_ok "已添加 ${host}:${name} -> ${dir}"
 }
 
-# worktree <host:base> <name> [branch]: 在远程为并行 agent 建 git worktree 并登记为新项目
+# worktree <host:base> <name> [branch] [--from <ref>]: 在远程为并行 agent 建 git worktree 并登记为新项目
+# 命名规范: 目录与本地挂载统一用下划线全称 <基础目录名>_worktree_<任务名>, 远程与本地挂载 1:1 对齐
+# 默认分支按现代 Git 规范使用 feature/<任务名>
 cmd_worktree() {
-    local spec="${1:-}" name="${2:-}" branch="${3:-}"
-    [[ -n "$spec" && -n "$name" ]] || die "用法: ${SCRIPT_NAME} worktree <主机[:基础项目]> <新项目名> [分支名]"
-    [[ "$name" =~ $NAME_RE ]] || die "项目名非法"
+    local spec="" name="" branch="" from_ref=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --from)
+                [[ -n "${2:-}" ]] || die "--from 需要基准引用参数(如 main、HEAD)"
+                from_ref="$2"; shift 2 ;;
+            -*) die "未知选项: $1" ;;
+            *)
+                if [[ -z "$spec" ]]; then spec="$1"
+                elif [[ -z "$name" ]]; then name="$1"
+                elif [[ -z "$branch" ]]; then branch="$1"
+                else die "多余参数: $1"
+                fi
+                shift ;;
+        esac
+    done
+    [[ -n "$spec" && -n "$name" ]] || die "用法: ${SCRIPT_NAME} worktree <主机[:基础项目]> <任务名> [分支名] [--from <基准引用>]"
+    [[ "$name" =~ $NAME_RE ]] || die "任务名非法: ${name}"
+    [[ "$from_ref" != -* ]] || die "--from 的值不能以 - 开头: ${from_ref}"
+    [[ "$branch" != -* ]] || die "分支名不能以 - 开头: ${branch}"
     load_target "$spec" || exit 1
     [[ "$NEED_PASSWORD" -eq 0 ]] || die "需要免密 SSH"
-    branch="${branch:-wt/${name}}"
-    local wdir; wdir="$(dirname "$P_DIR")/$(basename "$P_DIR")-${name}"
-    msg_info "远程创建 worktree: ${wdir} (分支 ${branch})"
-    rssh "cd $(rq "$P_DIR") && git worktree add -b $(rq "$branch") $(rq "$wdir")" || die "git worktree add 失败"
-    cmd_add_project "$HOST_ID" "$name" "$wdir"
-    echo "  打开: ${SCRIPT_NAME} open ${HOST_ID}:${name}"
+    (( ${#PROJECTS[@]} > 0 )) || [[ -z "$REMOTE_DIR" ]] || die "旧格式配置(REMOTE_DIR)请先改为 PROJECTS 数组,见 hosts.d/README.md"
+
+    local base_name norm_name task_name proj_name wdir
+    base_name="$(basename "$P_DIR")"
+    norm_name="${name//-/_}"
+    if [[ "$norm_name" == "${base_name}_worktree_"* ]]; then
+        proj_name="$norm_name"
+        task_name="${norm_name#"${base_name}"_worktree_}"
+    elif [[ "$norm_name" == "worktree_"* ]]; then
+        task_name="${norm_name#worktree_}"
+        proj_name="${base_name}_worktree_${task_name}"
+    else
+        task_name="$norm_name"
+        proj_name="${base_name}_worktree_${task_name}"
+    fi
+    [[ "$proj_name" =~ $NAME_RE && -n "$task_name" ]] || die "合成项目名非法: ${proj_name}"
+    branch="${branch:-feature/${task_name}}"
+    wdir="$(dirname "$P_DIR")/${proj_name}"
+
+    # 预检: 防止创建远程目录后因本地配置冲突留下孤立 worktree
+    printf '%s\n' "${PROJ_NAMES[@]}" | grep -qxF -- "$proj_name" && die "项目 ${HOST_ID}:${proj_name} 已存在"
+
+    local pre
+    pre="$(rssh "
+        test -d $(rq "$P_DIR") || { echo RC_NO_BASE; exit 0; }
+        git -C $(rq "$P_DIR") rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo RC_NOT_GIT; exit 0; }
+        test ! -e $(rq "$wdir") || { echo RC_DIR_EXISTS; exit 0; }
+        git -C $(rq "$P_DIR") show-ref --verify --quiet $(rq "refs/heads/${branch}") && echo RC_BRANCH_EXISTS || echo RC_BRANCH_NEW
+        [ -n \"\$(git -C $(rq "$P_DIR") status --porcelain 2>/dev/null)\" ] && echo RC_BASE_DIRTY || true
+    ")" || die "远程预检失败"
+
+    grep -qxF RC_NO_BASE <<<"$pre" && die "基础远程目录不存在: ${P_DIR}"
+    grep -qxF RC_NOT_GIT <<<"$pre" && die "基础远程目录不是 Git 仓库: ${P_DIR}"
+    grep -qxF RC_DIR_EXISTS <<<"$pre" && die "目标远程目录已存在: ${wdir}"
+    if grep -qxF RC_BASE_DIRTY <<<"$pre"; then
+        msg_warn "基础工作区(${P_DIR})存在未提交改动,不会被带入新 worktree(基于 ${from_ref:-HEAD})"
+    fi
+
+    if grep -qxF RC_BRANCH_EXISTS <<<"$pre"; then
+        [[ -z "$from_ref" ]] || die "分支 ${branch} 已存在,不能同时指定 --from ${from_ref}"
+        msg_info "远程挂接已有分支 ${branch} 到 worktree: ${wdir}"
+        rssh "cd $(rq "$P_DIR") && git worktree add $(rq "$wdir") $(rq "$branch")" || die "git worktree add 失败"
+    else
+        local base_ref="${from_ref:-HEAD}"
+        msg_info "远程创建 worktree: ${wdir} (新分支 ${branch}, 基准 ${base_ref})"
+        rssh "cd $(rq "$P_DIR") && git worktree add -b $(rq "$branch") $(rq "$wdir") $(rq "$base_ref")" || die "git worktree add 失败"
+    fi
+
+    cmd_add_project "$HOST_ID" "$proj_name" "$wdir"
+    echo "  远程目录: ${wdir}"
+    echo "  本地挂载: ${MOUNT_BASE}/${HOST_ID}/${proj_name}"
+    echo "  打开会话: ${SCRIPT_NAME} open ${HOST_ID}:${proj_name}"
+}
+
+# worktree-list <host[:base]>: 列出远程仓库所有 worktree 及其本地登记/挂载状态
+cmd_worktree_ls() {
+    local spec="${1:-}"
+    [[ -n "$spec" ]] || die "用法: ${SCRIPT_NAME} worktree-list <主机[:基础项目]>"
+    load_target "$spec" || exit 1
+    [[ "$NEED_PASSWORD" -eq 0 ]] || die "需要免密 SSH"
+
+    local out
+    out="$(rssh "cd $(rq "$P_DIR") && git worktree list")" || die "获取远程 git worktree list 失败"
+    echo "=== ${HOST_ID}:${PROJECT} 远程 worktree ==="
+    local line wt_path i reg_name mnt_st
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        wt_path="${line%%[[:space:]]*}"
+        reg_name="" mnt_st="未登记"
+        for ((i = 0; i < ${#PROJ_DIRS[@]}; i++)); do
+            if [[ "${PROJ_DIRS[$i]}" == "$wt_path" ]]; then
+                reg_name="${PROJ_NAMES[$i]}"
+                if in_mount_table "${PROJ_MOUNTS[$i]}"; then
+                    mnt_st="已挂载(${HOST_ID}:${reg_name})"
+                else
+                    mnt_st="已登记未挂载(${HOST_ID}:${reg_name})"
+                fi
+                break
+            fi
+        done
+        printf '  %s   [%s]\n' "$line" "$mnt_st"
+    done <<<"$out"
+}
+
+# worktree-rm <host:proj> [--force] [--delete-branch]: 安全移除远程 linked worktree、卸载挂载并清理登记
+cmd_worktree_rm() {
+    local spec="" force="" del_branch=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force|-f)      force=1; shift ;;
+            --delete-branch) del_branch=1; shift ;;
+            -*)              die "未知选项: $1" ;;
+            *)
+                [[ -z "$spec" ]] || die "多余参数: $1"
+                spec="$1"; shift ;;
+        esac
+    done
+    [[ -n "$spec" ]] || die "用法: ${SCRIPT_NAME} worktree-remove <主机:worktree项目名> [--force] [--delete-branch]"
+    [[ "$spec" == *:* ]] || die "安全限制: worktree-remove 必须显式指定 <主机:项目名>,避免误删默认主仓"
+    load_target "$spec" || exit 1
+    [[ "$NEED_PASSWORD" -eq 0 ]] || die "需要免密 SSH"
+    [[ "$PROJECT" != "${DEFAULT_PROJECT:-}" ]] || die "拒绝移除默认主项目 ${HOST_ID}:${PROJECT}"
+
+    # 校验目标确为 linked worktree(.git 为文件而非目录)并读取 common git dir 与分支名
+    local info cdir branch
+    info="$(rssh "
+        test -d $(rq "$P_DIR") || { echo RC_MISSING; exit 0; }
+        test -f $(rq "$P_DIR/.git") || { echo RC_NOT_LINKED_WT; exit 0; }
+        b=\$(git -C $(rq "$P_DIR") symbolic-ref --short HEAD 2>/dev/null || true)
+        c=\$(cd $(rq "$P_DIR") && cd \"\$(git rev-parse --git-common-dir)\" && pwd)
+        printf 'RC_OK\t%s\t%s\n' \"\$c\" \"\$b\"
+    ")" || die "远程检查 worktree 失败"
+
+    grep -qxF RC_MISSING <<<"$info" && die "远程 worktree 目录不存在: ${P_DIR}"
+    grep -qxF RC_NOT_LINKED_WT <<<"$info" && die "拒绝移除: ${P_DIR} 不是 linked git worktree(可能是主仓)"
+    IFS=$'\t' read -r _ cdir branch <<<"$(grep '^RC_OK' <<<"$info" | head -n1)"
+    [[ -n "$cdir" ]] || die "未能解析 git common dir"
+
+    # 其他机器上的 AI 会话 fuser 看不到: 查远程登记,有活跃会话时拒绝(--force 只放行未提交改动,不放行这里)
+    local scan busy
+    scan="$(remote_session_scan)" || die "无法读取远程会话登记,已中止(fail closed)"
+    busy="$(active_sessions_on "$P_DIR" "$scan")"
+    [[ -z "$busy" ]] || die "远程 ${P_DIR} 上还有活跃 AI 会话,拒绝移除:
+${busy}  请等这些会话退出(或确认已结束后运行 ${SCRIPT_NAME} sessions ${HOST_ID} --prune)再试"
+
+    # 能自动清理的登记: 数据文件中的 "名称=目录" 行,或旧版本写入 conf 的单行 PROJECTS+=(…);手写在 PROJECTS=( … ) 里的不自动改
+    local conf pf data_line conf_line reg_file="" reg_line=""
+    conf="${CONF_DIR}/${HOST_ID}.conf" pf="$(projects_file "$HOST_ID")"
+    data_line="${PROJECT}=${P_DIR}"
+    conf_line="$(printf 'PROJECTS+=(%q)' "${PROJECT}=${P_DIR}")"
+    if [[ -f "$pf" ]] && grep -qxF -- "$data_line" "$pf"; then reg_file="$pf" reg_line="$data_line"
+    elif grep -qxF -- "$conf_line" "$conf"; then reg_file="$conf" reg_line="$conf_line"; fi
+
+    # 先卸载本地挂载(有活跃进程时拒绝,除非 --force)
+    if in_mount_table "$P_MOUNT"; then
+        ( cmd_umount "${HOST_ID}:${PROJECT}" ${force:+--force} ) || die "本地挂载卸载失败,已中止移除"
+    fi
+
+    msg_info "移除远程 worktree: ${P_DIR}"
+    rssh "git --git-dir=$(rq "$cdir") worktree remove ${force:+--force} $(rq "$P_DIR") && git --git-dir=$(rq "$cdir") worktree prune" \
+        || die "git worktree remove 失败(若有未提交改动可加 --force)"
+
+    if [[ -n "$reg_file" ]]; then
+        remove_line_exact "$reg_file" "$reg_line" || die "清理登记失败,请手动从 ${reg_file} 删除: ${reg_line}"
+        load_host_config "$HOST_ID" || msg_warn "清理后配置校验异常,请检查 ${reg_file}"
+        msg_ok "已移除 worktree 并清理登记: ${HOST_ID}:${PROJECT}(${reg_file##*/})"
+    else
+        msg_warn "已移除远程 worktree,但 ${pf##*/} 与 ${conf##*/} 中都没有可自动清理的登记行;请手动删除 ${PROJECT} 的登记"
+    fi
+
+    if [[ -n "$del_branch" && -n "$branch" ]]; then
+        if rssh "git --git-dir=$(rq "$cdir") branch -d $(rq "$branch")"; then
+            msg_ok "已删除已合并分支: ${branch}"
+        else
+            msg_warn "分支 ${branch} 未合并或删除失败,已保留(手动清理请用 git branch -D)"
+        fi
+    fi
 }
 
 cmd_remove() {
@@ -1395,8 +1704,8 @@ cmd_remove() {
     else
         msg_warn "配置无效,跳过卸载;如仍有挂载请手动 fusermount -u ${MOUNT_BASE}/${TGT_HOST}/<项目>"
     fi
-    rm -f "$conf"
-    msg_ok "已删除 ${TGT_HOST}(SSH 密钥与 ~/.ssh/config 未改动)"
+    rm -f "$conf" "$(projects_file "$TGT_HOST")"
+    msg_ok "已删除 ${TGT_HOST}(含项目登记 ${TGT_HOST}.projects;SSH 密钥与 ~/.ssh/config 未改动)"
 }
 
 cmd_help() {
@@ -1418,7 +1727,11 @@ cmd_help() {
 管理:
   add <主机>                    交互式新增主机
   add-project <主机> <名> <路径> 给主机追加项目目录
-  worktree <目标> <名> [分支]   在远程建 git worktree 并登记为新项目(多 agent 并行)
+  worktree <目标> <任务名> [分支] [--from <引用>]
+                                在远程建 git worktree(<基础>_worktree_<任务名>)并 1:1 登记挂载(默认分支 feature/<任务名>)
+  worktree-list <目标>          列出远程 git worktree 及本地登记/挂载状态
+  worktree-remove <主机:项目> [--force] [--delete-branch]
+                                安全卸载并移除远程 linked worktree、prune 并清理配置登记
   mount <目标> | mount-all [主机] | umount-all [--force]
   sync <目标> [--dry-run|--allow-delete]  sync 模式: 单向推送本地 -> 远程;会删除远程文件时默认拒绝
   pull <目标> [--force]         sync 模式: 初次从远程拉取到本地工作区(${SRC_BASE}/<主机>/<项目>)
@@ -1430,7 +1743,7 @@ cmd_help() {
 示例:
   ${SCRIPT_NAME} open nvidia-57-100                    # 默认项目
   ${SCRIPT_NAME} open nvidia-57-100:atom_robot_test    # 指定项目
-  ${SCRIPT_NAME} worktree nvidia-57-100 feat-x         # 并行开发用 worktree
+  ${SCRIPT_NAME} worktree nvidia-57-100 human_interaction   # 并行开发用 worktree
   ${SCRIPT_NAME} check nvidia-57-100
   ${SCRIPT_NAME} umount nvidia-57-100
 EOF
@@ -1455,7 +1768,9 @@ rc_main() {
         ssh)            need "${1:-}"; cmd_ssh "$1" ;;
         add)            cmd_add "${1:-}" ;;
         add-project)    cmd_add_project "$@" ;;
-        worktree|wt)    cmd_worktree "$@" ;;
+        worktree|wt)                      cmd_worktree "$@" ;;
+        worktree-list|worktree-ls|wt-ls)  cmd_worktree_ls "$@" ;;
+        worktree-remove|worktree-rm|wt-rm) cmd_worktree_rm "$@" ;;
         sync)           need "${1:-}"; cmd_sync "$@" ;;
         pull)           need "${1:-}"; cmd_pull "$1" "${2:-}" ;;
         setup-ssh)      need "${1:-}"; setup_ssh_key "$1" ;;

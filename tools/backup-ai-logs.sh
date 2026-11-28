@@ -28,21 +28,34 @@ SELF="$(readlink -f "$0")"
 
 die() { echo "[ERROR] $*" >&2; exit 1; }
 DRY=""
+FAILED=0
+
+# rsync_ok <rsync 退出码> <来源>: 0 和 24(复制过程中源文件消失,如 CLI 正在清理旧会话)算成功;
+# 其他错误记下来继续备份其余来源,最后以非 0 退出
+rsync_ok() {
+    (( $1 == 0 || $1 == 24 )) && return 0
+    echo "[WARN] rsync 失败 rc=$1: $2" >&2
+    FAILED=1
+    return 1
+}
 
 # copy_tree <源目录> <目标目录>: 增量复制,不删除目标中已有的文件
 copy_tree() {
-    local src="$1" dst="$2"
+    local src="$1" dst="$2" out rc=0
     [[ -d "$src" ]] || { echo "  跳过(不存在): $src"; return 0; }
     mkdir -p "$dst"
-    rsync -a $DRY --itemize-changes --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' -- "$src/" "$dst/" \
-        | { grep -c '^>f' || true; } | xargs printf '  %-40s 新增/更新 %s 个文件\n' "${src/#"$HOME"/\~}"
+    out="$(rsync -a $DRY --itemize-changes --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' -- "$src/" "$dst/")" || rc=$?
+    rsync_ok "$rc" "$src" || return 0
+    printf '  %-40s 新增/更新 %s 个文件\n' "${src/#"$HOME"/\~}" "$(grep -c '^>f' <<<"$out" || true)"
 }
 
 # copy_file <源文件> <目标目录>
 copy_file() {
+    local rc=0
     [[ -f "$1" ]] || return 0
     mkdir -p "$2"
-    rsync -a $DRY -- "$1" "$2/"
+    rsync -a $DRY -- "$1" "$2/" || rc=$?
+    rsync_ok "$rc" "$1" || true
 }
 
 # copy_sqlite <源目录> <目标目录>: 对每个 .db 用 SQLite backup API 取一致快照(agy 运行中也安全)
@@ -84,6 +97,7 @@ backup() {
     copy_file "$CODEX_DIR/session_index.jsonl" "$DEST/raw/codex"
     copy_sqlite "$AGY_DIR/conversations"      "$DEST/raw/agy/conversations"
     copy_file "$AGY_DIR/history.jsonl"        "$DEST/raw/agy"
+    (( FAILED )) && die "部分来源备份失败(见上方 WARN),LAST_BACKUP 未更新"
     [[ -n "$DRY" ]] || date '+%F %T' > "$DEST/raw/LAST_BACKUP"
     echo "完成。备份总大小: $(du -sh "$DEST/raw" 2>/dev/null | cut -f1)"
 }

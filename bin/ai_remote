@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Unified Remote SSHFS/SSH Launcher
+# Usage: ./bin/ai_remote <claude|codex|agy|antigravity> <subcommand...>
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+usage() {
+    cat <<EOF
+用法: $0 <tool> <子命令...>
+
+tool:
+  claude              启动 Claude Code 远程开发 (lib/adapters/claude.sh)
+  codex               启动 Codex 远程开发 (lib/adapters/codex.sh)
+  agy | antigravity   启动 Antigravity (agy) 远程开发 (lib/adapters/antigravity.sh)
+
+示例:
+  $0 agy open nvidia-57-100:atom_robot_test
+  $0 claude worktree nvidia-57-100:atom_robot_test human_interaction
+  $0 claude worktree-list nvidia-57-100:atom_robot_test
+  $0 codex status
+  $0 agy help
+EOF
+}
+
+if [[ $# -lt 1 ]] || [[ "$1" == "-h" ]] || [[ "$1" == "--help" ]]; then
+    usage
+    exit 0
+fi
+
+tool="$1"
+shift
+
+case "$tool" in
+    claude)
+        export AI_REMOTE_SCRIPT_NAME="$0 claude"
+        exec "${ROOT_DIR}/lib/adapters/claude.sh" "$@"
+        ;;
+    codex)
+        export AI_REMOTE_SCRIPT_NAME="$0 codex"
+        exec "${ROOT_DIR}/lib/adapters/codex.sh" "$@"
+        ;;
+    agy|antigravity)
+        export AI_REMOTE_SCRIPT_NAME="$0 agy"
+        exec "${ROOT_DIR}/lib/adapters/antigravity.sh" "$@"
+        ;;
+    *)
+        echo "[ERROR] 未知工具: ${tool}（可选: claude | codex | agy）" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

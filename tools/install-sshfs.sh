@@ -36,8 +36,10 @@ echo "${SHA256}  sshfs-${VERSION}.tar.xz" | sha256sum -c --quiet || die "sha256 
 export GNUPGHOME="$WORK/gnupg"; mkdir -m 700 "$GNUPGHOME"
 curl -fsSL "https://keys.openpgp.org/vks/v1/by-fingerprint/${SIGNER_FPR}" -o key.asc || die "获取签名公钥失败"
 gpg -q --import key.asc 2>/dev/null
-gpg --status-fd 1 --verify "sshfs-${VERSION}.tar.xz.asc" "sshfs-${VERSION}.tar.xz" 2>/dev/null \
-    | grep -q "VALIDSIG ${SIGNER_FPR}" || die "签名验证失败,中止"
+# 先完整收集 status 输出再匹配: pipefail 下 grep -q 提前退出会让 gpg 收到 SIGPIPE,把验签成功误判为失败
+gpg_status="$(gpg --status-fd 1 --verify "sshfs-${VERSION}.tar.xz.asc" "sshfs-${VERSION}.tar.xz" 2>/dev/null)" \
+    || die "签名验证失败,中止"
+grep -q "VALIDSIG ${SIGNER_FPR}" <<<"$gpg_status" || die "签名不是预期签名者 ${SIGNER_FPR},中止"
 echo "[OK] sha256 与签名验证通过(${SIGNER_FPR})"
 
 tar -xf "sshfs-${VERSION}.tar.xz"

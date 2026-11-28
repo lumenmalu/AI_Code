@@ -26,7 +26,7 @@ tool=all n=10 kw=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         claude|codex|agy|all) tool="$1" ;;
-        -n) n="${2:?}"; shift ;;
+        -n) n="${2:?}"; [[ "$n" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "-n 需要 1-9999 的整数" >&2; exit 1; }; shift ;;
         -k) kw="${2:?}"; shift ;;
         -h|--help) sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "未知参数: $1(见 --help)" >&2; exit 1 ;;
@@ -35,17 +35,18 @@ while [[ $# -gt 0 ]]; do
 done
 command -v jq >/dev/null || { echo "需要 jq: sudo apt install jq" >&2; exit 1; }
 
-# resume_hint <入口脚本相对路径> <目录> <恢复参数...>: 目录在挂载点下时给出经本工具恢复的命令
+# resume_hint <工具名> <目录> <恢复参数...>: 目录在挂载点下时给出经 bin/ai_remote 恢复的命令
 resume_hint() {
-    local entry="$1" dir="$2" base; shift 2
+    local t="$1" dir="$2" base; shift 2
     for base in "$MOUNT_BASE" "$SRC_BASE"; do      # sshfs 挂载点或 sync 本地工作区
         [[ "$dir" == "$base"/*/* ]] && break
     done
     local rel="${dir#"$base"/}"
     if [[ "$dir" == "$base"/*/* && "$rel" != */*/* ]]; then
-        echo "      恢复: $ROOT/$entry open ${rel%%/*}:${rel#*/} -- $*"
+        echo "      恢复: $ROOT/bin/ai_remote $t open ${rel%%/*}:${rel#*/} -- $*"
     else
-        echo "      恢复: cd $dir && ${entry##*/remote-} $*" | sed 's/antigravity.sh/agy/;s/claude.sh/claude/;s/codex.sh/codex/'
+        local qdir; qdir="$(printf '%q' "$dir")"
+        echo "      恢复: cd $qdir && $t $*"
     fi
 }
 
@@ -55,8 +56,10 @@ clip() { local s; s="$(tr '\n\t' '  ')"; s="${s//  / }"; printf '%s' "${s:0:60}"
 list_claude() {
     echo "== Claude Code(记录 ${CLAUDE_DIR/#$HOME/\~}/projects;默认 30 天后自动删除)"
     local files f i=0
-    files=$(ls -t "$CLAUDE_DIR"/projects/*/*.jsonl 2>/dev/null) || { echo "   (没有记录)"; return; }
-    for f in $files; do
+    files="$(find "$CLAUDE_DIR/projects" -mindepth 2 -maxdepth 2 -name '*.jsonl' -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)"
+    [[ -n "$files" ]] || { echo "   (没有记录)"; return; }
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
         [[ -n "$kw" ]] && ! grep -qF -- "$kw" "$f" && continue
         local id cwd first
         id="$(basename "$f" .jsonl)"
@@ -64,9 +67,9 @@ list_claude() {
         first="$(jq -r 'select(.type == "user" and (.message.content | type) == "string") | .message.content
                        | select(startswith("<") | not)' "$f" 2>/dev/null | head -1 | clip)"
         printf '  %s  %s  %s\n      %s\n' "$(date -r "$f" '+%F %H:%M')" "$id" "${cwd:-?}" "${first:-(无文本提示)}"
-        resume_hint Claude/claude-ssh/remote-claude.sh "${cwd:-.}" --resume "$id"
+        resume_hint claude "${cwd:-.}" --resume "$id"
         i=$((i + 1)); (( i >= n )) && break
-    done
+    done <<<"$files"
     (( i > 0 )) || echo "   (没有匹配的对话)"
 }
 
@@ -76,6 +79,7 @@ list_codex() {
     files=$(find "$CODEX_DIR/sessions" -name 'rollout-*.jsonl*' -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-)
     [[ -n "$files" ]] || { echo "   (没有记录)"; return; }
     while IFS= read -r f; do
+        # shellcheck disable=SC2209  # 变量保存的是命令名(cat 或 zstdcat),不是命令输出
         cat=cat; [[ "$f" == *.zst ]] && { command -v zstdcat >/dev/null || continue; cat=zstdcat; }
         [[ -n "$kw" ]] && ! $cat "$f" 2>/dev/null | grep -qF -- "$kw" && continue
         local meta id cwd first
@@ -86,7 +90,7 @@ list_codex() {
                        | .payload.content[0].text // empty | ltrimstr("\n")
                        | select(startswith("<") or startswith("#") | not)' 2>/dev/null | head -1 | clip)"
         printf '  %s  %s  %s\n      %s\n' "$(date -r "$f" '+%F %H:%M')" "${id:-?}" "${cwd:-?}" "${first:-(无文本提示)}"
-        resume_hint Codex/codex-ssh/remote-codex.sh "${cwd:-.}" resume "${id:-}"
+        resume_hint codex "${cwd:-.}" resume "${id:-}"
         i=$((i + 1)); (( i >= n )) && break
     done <<<"$files"
     (( i > 0 )) || echo "   (没有匹配的对话)"
@@ -98,19 +102,20 @@ list_agy() {
     [[ -r "$h" ]] || { echo "   (没有记录)"; return; }
     # 按对话分组: 最后时间、目录、首条提示;关键词只在提示词里查(回复在 SQLite 里)
     local rows
-    rows="$(jq -rs --arg kw "$kw" '
-        map(select(.conversationId != null))
+    # 逐行容错解析: 正在写入被截断的末行、缺字段的记录不能让整个列表为空
+    rows="$(jq -R 'fromjson? // empty | select(type == "object")' "$h" 2>/dev/null | jq -rs --arg kw "$kw" '
+        map(select(.conversationId != null) | .display = (.display // "" | tostring) | .timestamp = (.timestamp // 0))
         | group_by(.conversationId)
         | map(select($kw == "" or (map(.display) | join("\n") | contains($kw))))
         | map({id: .[0].conversationId, last: (map(.timestamp) | max), ws: (.[0].workspace // "?"),
-               first: (map(select((.display | startswith("/")) and (.display | contains(" ") | not) | not)) | .[0].display // "(只有命令)")})
+               first: (map(select(.display != "" and ((.display | startswith("/")) and (.display | contains(" ") | not) | not))) | .[0].display // "(只有命令)")})
         | sort_by(-.last) | .[]
-        | "\(.last / 1000 | strflocaltime("%F %H:%M"))\t\(.id)\t\(.ws)\t\(.first)"' "$h" 2>/dev/null | head -n "$n")"
+        | "\(.last / 1000 | strflocaltime("%F %H:%M"))\t\(.id)\t\(.ws)\t\(.first)"' 2>/dev/null | head -n "$n")"
     [[ -n "$rows" ]] || { echo "   (没有匹配的对话)"; return; }
     local t id ws first
     while IFS=$'\t' read -r t id ws first; do
         printf '  %s  %s  %s\n      %s\n' "$t" "$id" "$ws" "$(clip <<<"$first")"
-        resume_hint Antigravity/antigravity-ssh/remote-antigravity.sh "$ws" -r "$id"
+        resume_hint agy "$ws" -r "$id"
     done <<<"$rows"
 }
 

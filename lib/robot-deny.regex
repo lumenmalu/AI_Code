@@ -13,32 +13,43 @@
 \bros2[[:space:]]+bag[[:space:]]+play\b
 \brosbag[[:space:]]+play\b
 \bros2[[:space:]]+component[[:space:]]+(load|standalone)\b
-\bros2[[:space:]]+control[[:space:]]+(switch_controllers|set_controller_state|load_controller|unload_controller|set_hardware_component_state)\b
+\bros2[[:space:]]+control[[:space:]]+(switch_controllers|set_controller_state|load_controller|unload_controller|reload_controller_libraries|cleanup_controller|set_hardware_component_state)\b
 # ROS 1 遗留
 \b(roslaunch|rosrun)\b
 \brostopic[[:space:]]+pub\b
 \brosservice[[:space:]]+call\b
-# CAN / 串口直接写
-\b(cansend|cangen|canplayer)\b
-\bip[[:space:]]+link[[:space:]]+set\b
+# CAN / 串口直接写、网络接口启停(ip 允许全局选项与子命令缩写: ip -d l set、ip -n ns link set)
+\b(cansend|cangen|canplayer|slcand|slcan_attach)\b
+\bip([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+l(i|in|ink)?[[:space:]]+(s|se|set|add|del|delete|change)\b
+\bifconfig[[:space:]]+[^[:space:]]+([[:space:]]+[^;&|[:space:]]+)*[[:space:]]+(up|down)\b
+\b(ifup|ifdown)\b
 \bstty\b
 >[[:space:]]*/dev/(tty[A-Za-z]|serial/)
 \btee\b[^;&|]*/dev/(tty|serial/)
+\b(cp|mv|install|socat|screen|cu)\b[^;&|]*[[:space:]]/dev/(tty[A-Za-z]|serial/)
+\b(minicom|picocom|microcom)\b
 # GPIO(电机电源继电器、急停线): 写入 sysfs 或用 libgpiod 置位;读取(cat、gpioget)放行
 >[[:space:]]*/sys/class/(gpio|pwm)
 \btee\b[^;&|]*/sys/class/(gpio|pwm)
 \bgpioset\b
+# I2C / 物理内存寄存器写(电源管理、电机驱动板)
+\b(i2cset|i2ctransfer|devmem2?)\b
+# 内核模块装卸(CAN/USB 驱动)、Jetson 功耗模式(nvpmodel -m 可能触发重启)
+\b(insmod|rmmod|modprobe)\b
+\bnvpmodel\b[^;&|]*[[:space:]]-m\b
 # 服务启停、重启机器
-\bsystemctl[[:space:]]+(start|stop|restart|reload|enable|disable|kill|isolate)\b
+# 允许全局选项插在中间: systemctl --user stop、systemctl -H host restart
+\bsystemctl([[:space:]]+(-[HM][[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(start|stop|restart|try-restart|reload|reload-or-restart|try-reload-or-restart|enable|disable|mask|kill|isolate|reboot|poweroff|halt|kexec|suspend|hibernate)\b
+\bservice[[:space:]]+[^[:space:]]+[[:space:]]+(start|stop|restart|reload|force-reload)\b
 \b(reboot|shutdown|poweroff|halt)\b
 \b(init|telinit)[[:space:]]+[0-6sSqQ]\b
 # 杀进程: 杀掉控制器/驱动节点会让动态平衡系统失稳
 \b(kill|pkill|killall)\b
-# 容器: 启动或在容器内执行(控制栈常跑在容器里)
-\bdocker[[:space:]]+(run|start|restart|exec|compose[[:space:]]+(up|start|restart|run|exec))\b
-\bdocker-compose[[:space:]]+(up|start|restart|run|exec)\b
+# 容器: 启停或在容器内执行(控制栈常跑在容器里)。选项可插在中间: docker --context x run、docker compose -f a.yml up
+\b(docker|podman|nerdctl|docker-compose|podman-compose)\b[^;&|]*[[:space:]](run|start|restart|exec|up|down|stop|kill|pause|unpause)\b
 # 刷固件 / 写块设备
 \b(dfu-util|fastboot|st-flash|openocd|esptool(\.py)?|avrdude|flash\.sh)\b
 \bdd[[:space:]].*of=/dev/
 # 提权
 \bsudo\b
+(^|[;&|(!{[:space:]])(su|doas|pkexec|runuser)([[:space:]]|$)

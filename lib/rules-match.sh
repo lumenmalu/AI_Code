@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # rules-match.sh - 命令规则匹配(guard-bash.sh 与 remote-guard.sh 共用,被 source)
 #
 # 规则文件: 每行一个 ERE,# 开头为注释。匹配前先规范化命令文本:
@@ -25,6 +26,7 @@ rules_match() {
         [[ -z "${re//[[:space:]]/}" || "$re" =~ ^[[:space:]]*# ]] && continue
         rc=0
         printf '%s' "$text" | grep -zqE -- "$re" 2>/dev/null || rc=$?
+        # shellcheck disable=SC2034  # RULE_HIT / RULE_ERR 是给调用方(guard-bash.sh、remote-guard.sh)的输出变量
         case $rc in
             0) RULE_HIT="$re"; return 0 ;;
             1) ;;
