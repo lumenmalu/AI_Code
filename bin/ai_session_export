@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Universal Single-Session Markdown Exporter (agy / Claude Code / Codex)
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+exec python3 -I "${SCRIPT_DIR}/../tools/ai_session_export.py" "$@"
