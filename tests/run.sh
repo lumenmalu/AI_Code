@@ -1,0 +1,683 @@
+#!/usr/bin/env bash
+#
+# tests/run.sh - remote-common.sh 离线测试(不连网、不真实挂载)
+#
+# ssh / sshfs / fusermount / fuser / claude / codex / agy 全部用 PATH 桩替换:
+#   - "远程" = 本机临时目录,ssh 桩在本地 bash -c 执行远程命令
+#   - sshfs 桩把挂载点替换为指向远程目录的符号链接,并写入假挂载表 RC_MOUNTS_FILE
+# 用法: tests/run.sh
+
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+T="$(mktemp -d)"
+trap '[[ -f "$T/stub-pids" ]] && xargs -r kill < "$T/stub-pids" 2>/dev/null; rm -rf "$T"' EXIT
+
+PASS=0 FAIL=0
+ok()   { PASS=$((PASS+1)); echo "  ok   $*"; }
+bad()  { FAIL=$((FAIL+1)); echo "  FAIL $*"; }
+check() { local d="$1"; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
+
+mkdir -p "$T/bin" "$T/hosts" "$T/mnt" "$T/state" "$T/remote/proj_a" "$T/remote/proj_b"
+export REMOTE_AI_HOSTS_DIR="$T/hosts" REMOTE_AI_MOUNT_BASE="$T/mnt" REMOTE_AI_STATE_DIR="$T/state" REMOTE_AI_SRC_BASE="$T/src"
+export RC_MOUNTS_FILE="$T/mounts" RC_SSH_CONFIG="$T/ssh_config" STUB_LOG="$T/calls.log"
+: > "$RC_MOUNTS_FILE"; : > "$RC_SSH_CONFIG"; : > "$STUB_LOG"
+export STUB_KNOWN_HOSTS="robo"
+echo "0123456789abcdef0123456789abcdef" > "$T/machine-id"; export RC_MACHINE_ID_FILE="$T/machine-id"
+export REMOTE_AI_REMOTE_REG="$T/reg"   # 远程会话注册表(桩 ssh 在本地执行,不能写真实 HOME)   # ssh -G 对这些名字返回"有专门配置"
+
+cat > "$T/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+echo "ssh $*" >> "$STUB_LOG"
+if [[ "$1" == "-G" ]]; then
+    shift; hn=""
+    # 跳过选项取目标;模拟 -o HostName=… 覆盖
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --) shift; break ;;
+            -o) [[ "${2,,}" == hostname=* ]] && hn="${2#*=}"; shift 2 ;;
+            -[BbcDEeFIiJLlmOPpQRSWw]) shift 2 ;;
+            -?*) shift ;;
+            *) break ;;
+        esac
+    done
+    echo "host $1"; echo "hostname ${hn:-$1}"; echo "port 22"
+    if [[ " $STUB_KNOWN_HOSTS " == *" $1 "* ]]; then echo "identityfile /k"; echo "controlmaster auto"; else echo "controlmaster false"; fi
+    exit 0
+fi
+# 跳过选项,取目标与远程命令
+while [[ $# -gt 0 ]]; do case "$1" in -o|-p) shift 2 ;; -t) shift ;; *) break ;; esac; done
+shift   # 目标
+[[ -n "${STUB_SSH_FAIL:-}" ]] && exit 255
+[[ -n "${STUB_SSH_PRE:-}" && "$*" == *RC_PRUNE* ]] && bash -c "$STUB_SSH_PRE"
+# 真实远程没有本地会话的 PATH 包装: 去掉 .../sessions/<id>/bin
+PATH="$(tr ':' '\n' <<<"$PATH" | grep -v '/sessions/[^/]*/bin$' | paste -sd:)"
+exec bash -c "$*"
+EOF
+cat > "$T/bin/sshfs" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == --version ]] && { echo "SSHFS version ${STUB_SSHFS_VERSION:-3.7.7}"; exit 0; }
+echo "sshfs $*" >> "$STUB_LOG"
+src="${1#*:}" mnt="$2"
+sleep "${STUB_SSHFS_DELAY:-0}"
+rmdir "$mnt" && ln -s "$src" "$mnt" && echo "stub $mnt fuse.sshfs rw 0 0" >> "$RC_MOUNTS_FILE"
+# 模拟 sshfs 常驻后台: 子进程继承全部 fd(包括可能泄漏的锁 fd)
+( sleep 20 ) </dev/null >/dev/null 2>&1 &
+echo $! >> "${RC_MOUNTS_FILE%/*}/stub-pids"
+EOF
+# rsync 桩: 去掉 -e,把 "目标:/路径" 还原成本地路径后调用真实 rsync(保留 --delete/--exclude 等真实语义)
+REAL_RSYNC="$(command -v rsync)"
+cat > "$T/bin/rsync" <<EOF
+#!/usr/bin/env bash
+echo "rsync \$*" >> "\$STUB_LOG"
+[[ -n "\${STUB_SSH_FAIL:-}" ]] && { echo "ssh: connect to host failed" >&2; exit 255; }
+args=(); skip=0
+for a in "\$@"; do
+    if [[ \$skip == 1 ]]; then skip=0; continue; fi
+    [[ "\$a" == -e ]] && { skip=1; continue; }
+    [[ "\$a" =~ ^[A-Za-z0-9._-]+:/ ]] && a="\${a#*:}"
+    args+=("\$a")
+done
+exec "$REAL_RSYNC" "\${args[@]}"
+EOF
+cat > "$T/bin/fusermount" <<'EOF'
+#!/usr/bin/env bash
+echo "fusermount $*" >> "$STUB_LOG"
+mnt="${!#}"
+[[ "$1" == "-u" && -n "${STUB_BUSY:-}" ]] && exit 1
+grep -v " $mnt " "$RC_MOUNTS_FILE" > "$RC_MOUNTS_FILE.n"; mv "$RC_MOUNTS_FILE.n" "$RC_MOUNTS_FILE"
+[[ -L "$mnt" ]] && rm "$mnt" && mkdir "$mnt"
+exit 0
+EOF
+cat > "$T/bin/fuser" <<'EOF'
+#!/usr/bin/env bash
+[[ -n "${STUB_BUSY:-}" ]] && echo " $$"
+exit 0
+EOF
+# AI CLI 桩: 打印启动参数;把 --settings / --append-system-prompt-file / developer_instructions 的内容
+# 存到 $T/last/<工具>-*(会话目录在 CLI 退出后会被清理);STUB_RUN 模拟 AI 在会话内执行的命令(继承 PATH)
+mkdir -p "$T/last"
+for b in claude codex agy; do
+    cat > "$T/bin/$b" <<EOF
+#!/usr/bin/env bash
+echo "LAUNCH $b pwd=\$PWD args=\$*"
+rm -f "$T/last/$b-"*
+a=("\$@")
+for ((i = 0; i < \${#a[@]}; i++)); do
+    case "\${a[i]}" in
+        --settings) cp "\${a[i+1]}" "$T/last/$b-settings.json" ;;
+        --append-system-prompt-file) cp "\${a[i+1]}" "$T/last/$b-instr.md" ;;
+        developer_instructions=*) printf '%s' "\${a[i]#developer_instructions=}" | jq -j . > "$T/last/$b-instr.md" ;;
+    esac
+done
+[[ -n "\${STUB_RUN:-}" ]] && bash -c "\$STUB_RUN"
+exit 0
+EOF
+done
+chmod +x "$T/bin/"*
+export PATH="$T/bin:$PATH"
+
+CL="$ROOT/Claude/claude-ssh/remote-claude.sh"
+CX="$ROOT/Codex/codex-ssh/remote-codex.sh"
+AG="$ROOT/Antigravity/antigravity-ssh/remote-antigravity.sh"
+
+cat > "$T/hosts/robo.conf" <<EOF
+REMOTE_USER="u"; REMOTE_HOST="10.0.0.1"; SSH_ALIAS="robo"
+PROJECTS=("a=$T/remote/proj_a" "b=$T/remote/proj_b")
+DEFAULT_PROJECT="a"
+EOF
+
+echo "== 配置校验"
+check "list 显示两个项目" bash -c "'$CL' list | grep -q 'robo:a' && '$CL' list | grep -q 'robo:b'"
+cat > "$T/hosts/legacy.conf" <<EOF
+REMOTE_USER="u"; REMOTE_HOST="h"; REMOTE_DIR="$T/remote/proj_a"; LOCAL_MOUNT="$T/mnt/legacy_old"
+EOF
+check "旧格式兼容为 default 项目" bash -c "'$CL' status legacy | grep -q 'legacy:default' && '$CL' status legacy | grep -q '$T/mnt/legacy_old'"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a")\nSKIP_PERMISSIONS=yes\n' > "$T/hosts/bad1.conf"
+check "ROBOT 默认 yes 时 SKIP=yes 被拒" bash -c "! '$CL' status bad1 2>&1 >/dev/null; '$CL' status bad1 2>&1 | grep -q 'fail closed'"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=rel/path")\n' > "$T/hosts/bad2.conf"
+check "相对路径被拒" bash -c "! '$CL' status bad2 >/dev/null 2>&1"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a" "x=/b")\n' > "$T/hosts/bad3.conf"
+check "重复项目名被拒" bash -c "! '$CL' status bad3 >/dev/null 2>&1"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a")\nDEFAULT_PROJECT=y\n' > "$T/hosts/bad4.conf"
+check "DEFAULT_PROJECT 不存在被拒" bash -c "! '$CL' status bad4 >/dev/null 2>&1"
+check "不存在的项目被拒" bash -c "! '$CL' status robo:zzz >/dev/null 2>&1"
+check "非法目标名被拒" bash -c "! '$CL' status 'robo:a;rm' >/dev/null 2>&1"
+rm -f "$T/hosts/bad"*.conf "$T/hosts/legacy.conf"
+
+echo "== 挂载"
+"$CL" mount robo:a >/dev/null 2>&1
+check "mount robo:a 成功" bash -c "[[ -f '$T/mnt/robo/a/.' || -d '$T/mnt/robo/a' ]] && grep -q ' $T/mnt/robo/a ' '$RC_MOUNTS_FILE'"
+check "sshfs 不含 kernel_cache/compression,且绕开 ControlMaster" bash -c "grep '^sshfs' '$STUB_LOG' | tail -1 | grep -v -e kernel_cache -e compression | grep -q 'ControlPath=none'"
+n1=$(grep -c '^sshfs' "$STUB_LOG")
+"$CL" mount robo:a >/dev/null 2>&1
+check "重复 mount 幂等(不再调用 sshfs)" test "$(grep -c '^sshfs' "$STUB_LOG")" -eq "$n1"
+RC_LOCK_WAIT=2 "$CX" mount robo:a >/dev/null 2>&1
+check "另一工具再挂同一项目不因后台 sshfs 持锁而超时(回归)" test $? -eq 0
+
+# 并发挂载同一项目: 只应调用一次 sshfs
+n1=$(grep -c '^sshfs' "$STUB_LOG")
+STUB_SSHFS_DELAY=1 "$CL" mount robo:b >/dev/null 2>&1 &
+STUB_SSHFS_DELAY=1 "$CX" mount robo:b >/dev/null 2>&1 &
+wait
+check "并发 mount 由 flock 串行化,只挂一次" test "$(grep -c '^sshfs' "$STUB_LOG")" -eq "$((n1+1))"
+
+out="$(STUB_SSHFS_VERSION=3.7.3 "$CL" check robo 2>&1)"
+check "sshfs < 3.7.6 时 check 报 CVE 警告" bash -c "grep -q 'CVE-2026-47187' <<<\"\$0\"" "$out"
+out="$("$CL" check robo 2>&1)"
+check "sshfs >= 3.7.6 时不警告" bash -c "! grep -q 'CVE' <<<\"\$0\"" "$out"
+
+echo "== 卸载"
+STUB_BUSY=1 "$CL" umount robo:a >/dev/null 2>&1; rc=$?
+check "有进程在用时拒绝卸载" test $rc -ne 0
+check "  且仍保持挂载" grep -q " $T/mnt/robo/a " "$RC_MOUNTS_FILE"
+"$CL" umount robo:a --force >/dev/null 2>&1
+check "--force 卸载成功" bash -c "! grep -q ' $T/mnt/robo/a ' '$RC_MOUNTS_FILE'"
+"$CL" umount robo >/dev/null 2>&1
+check "umount <主机> 卸载全部项目" bash -c "! grep -q 'mnt/robo' '$RC_MOUNTS_FILE'"
+
+echo "== 失效挂载自动恢复"
+"$CL" mount robo:a >/dev/null 2>&1
+rm "$T/mnt/robo/a"; ln -s "$T/nonexistent" "$T/mnt/robo/a"     # 模拟远端断开: stat 失败
+check "status 报告失效" bash -c "'$CL' status robo:a 2>&1 | grep -q '失效'"
+"$CL" mount robo:a >/dev/null 2>&1
+check "再次 mount 先懒卸载再重挂" bash -c "grep -q 'fusermount -uz $T/mnt/robo/a' '$STUB_LOG' && [[ -d '$T/mnt/robo/a/' ]] && stat '$T/mnt/robo/a/' >/dev/null"
+"$CL" umount robo --force >/dev/null 2>&1
+
+echo "== 上级目录仍挂载时拒绝"
+echo "stub $T/mnt/robo fuse.sshfs rw 0 0" >> "$RC_MOUNTS_FILE"
+check "旧版单目录挂载存在时拒绝 mkdir 进去" bash -c "! '$CL' mount robo:a >/dev/null 2>&1"
+grep -v " $T/mnt/robo " "$RC_MOUNTS_FILE" > "$T/m"; mv "$T/m" "$RC_MOUNTS_FILE"
+
+echo "== SSH 不通"
+STUB_SSH_FAIL=1 "$CL" mount robo:a >/dev/null 2>&1; rc=$?
+check "SSH 不通时 mount 失败且不调用 sshfs 挂载" test $rc -ne 0
+
+echo "== 开发说明: file 型(agy 写 GEMINI.md 标记段)"
+git -C "$T/remote/proj_a" init -q
+"$CL" mount robo:a >/dev/null 2>&1
+printf '# 用户自己的内容\n' > "$T/remote/proj_a/GEMINI.md"
+"$AG" gen-md robo:a >/dev/null 2>&1
+f="$T/remote/proj_a/GEMINI.md"
+check "标记段写入且保留用户内容" bash -c "grep -q '用户自己的内容' '$f' && grep -q '>>> remote-antigravity-ssh >>>' '$f' && grep -q 'robo:a' '$f'"
+check "  内容为统一模板(sshfs + 公共段),不含旧模板的冲突说法" bash -c "grep -q 'SSHFS 挂载' '$f' && grep -q '真机安全' '$f' && grep -q 'RC_CONFIRM' '$f' && ! grep -q '速度快' '$f' && ! grep -q 'pip install -r' '$f'"
+check "加入 .git/info/exclude" grep -qxF '/GEMINI.md' "$T/remote/proj_a/.git/info/exclude"
+cp "$f" "$T/before"; "$AG" gen-md robo:a >/dev/null 2>&1; "$AG" gen-md robo:a >/dev/null 2>&1
+check "重复生成幂等(内容不变)" cmp -s "$f" "$T/before"
+check "exclude 不重复追加" test "$(grep -cxF '/GEMINI.md' "$T/remote/proj_a/.git/info/exclude")" -eq 1
+grep -vxF '<!-- <<< remote-antigravity-ssh <<<' "$f" > "$T/half"; cp "$T/half" "$f"; echo '# 结束标记被删后用户追加的内容' >> "$f"
+"$AG" gen-md robo:a >/dev/null 2>&1; rc=$?
+check "只剩开始标记时拒绝改写,不吞掉用户内容(回归)" bash -c "[[ $rc -ne 0 ]] && grep -q '结束标记被删后用户追加的内容' '$f'"
+printf 'x\n' > "$f"; git -C "$T/remote/proj_a" add -f GEMINI.md
+out="$("$AG" gen-md robo:a 2>&1)"
+check "已被 git 跟踪的 GEMINI.md 不被修改,并说明会话读不到说明" bash -c "[[ \$(cat '$f') == x ]] && grep -q '读不到最新的开发说明' <<<\"\$0\"" "$out"
+git -C "$T/remote/proj_a" rm -q --cached GEMINI.md; rm -f "$f"
+
+echo "== 开发说明: inject 型(Claude / Codex 启动参数注入,不写项目文件)"
+out="$("$CL" open robo:a 2>&1)"
+check "claude 带 --append-system-prompt-file,内容为统一模板" bash -c "grep -q -- '--append-system-prompt-file' <<<\"\$0\" && grep -q 'SSHFS 挂载' '$T/last/claude-instr.md' && grep -q 'robo:a' '$T/last/claude-instr.md' && grep -q '优先于' '$T/last/claude-instr.md'" "$out"
+check "  不写 CLAUDE.local.md" test ! -e "$T/remote/proj_a/CLAUDE.local.md"
+out="$("$CX" open robo:a 2>&1)"
+check "codex 带 -c developer_instructions,内容与 claude 相同" bash -c "grep -q 'developer_instructions=' <<<\"\$0\" && cmp -s '$T/last/codex-instr.md' '$T/last/claude-instr.md'" "$out"
+check "  不写 AGENTS.md" test ! -e "$T/remote/proj_a/AGENTS.md"
+printf '# 团队规则\n\n<!-- >>> remote-claude-ssh >>>\n旧说明\n<!-- <<< remote-claude-ssh <<<\n' > "$T/remote/proj_a/CLAUDE.local.md"
+"$CL" open robo:a >/dev/null 2>&1
+check "未跟踪文件中旧版标记段被删除,用户内容保留" bash -c "grep -q '团队规则' '$T/remote/proj_a/CLAUDE.local.md' && ! grep -q '旧说明' '$T/remote/proj_a/CLAUDE.local.md'"
+printf '<!-- >>> remote-codex-ssh >>>\n旧说明\n<!-- <<< remote-codex-ssh <<<\n' > "$T/remote/proj_a/AGENTS.md"
+"$CX" open robo:a >/dev/null 2>&1
+check "只含旧版标记段的未跟踪文件被删除" test ! -e "$T/remote/proj_a/AGENTS.md"
+printf '# 团队规则\n<!-- >>> remote-claude-ssh >>>\n旧说明\n<!-- <<< remote-claude-ssh <<<\n' > "$T/remote/proj_a/CLAUDE.local.md"
+git -C "$T/remote/proj_a" add CLAUDE.local.md; cp "$T/remote/proj_a/CLAUDE.local.md" "$T/before"
+out="$("$CL" open robo:a 2>&1)"
+check "被 git 跟踪且含旧标记段: 不修改、警告,仍注入" bash -c "cmp -s '$T/before' '$T/remote/proj_a/CLAUDE.local.md' && grep -q '工具不修改它' <<<\"\$0\" && grep -q -- '--append-system-prompt-file' <<<\"\$0\"" "$out"
+git -C "$T/remote/proj_a" rm -q --cached CLAUDE.local.md; rm -f "$T/remote/proj_a/CLAUDE.local.md"
+o="$("$CL" gen-md robo:a 2>/dev/null)"
+check "gen-md 对注入型工具只打印内容" bash -c "grep -q 'SSHFS 挂载' <<<\"\$0\" && [[ ! -e '$T/remote/proj_a/CLAUDE.local.md' ]]" "$o"
+
+echo "== 启动与真机门禁"
+out="$("$CL" open robo:a -y 2>&1)"; rc=$?
+check "ROBOT=yes 拒绝 -y" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<'$out'"
+out="$("$CL" open robo:a 2>&1)"
+check "claude 在挂载点启动并带 --settings" bash -c "grep -q 'LAUNCH claude pwd=$T/mnt/robo/a args=--settings' <<<\"\$0\"" "$out"
+sf="$T/last/claude-settings.json"
+check "settings 含 PreToolUse Bash hook" bash -c "jq -e '.hooks.PreToolUse[0].matcher==\"Bash\"' '$sf' >/dev/null"
+out="$("$CX" open robo:a 2>&1)"
+check "codex 带 workspace-write 且放开网络" bash -c "grep -q 'sandbox_workspace_write.network_access=true' <<<\"\$0\"" "$out"
+sed -i 's/^REMOTE_USER/ROBOT="no"; REMOTE_USER/' "$T/hosts/robo.conf"
+out="$("$AG" open robo:a -y 2>&1)"
+check "ROBOT=no 时 agy -y 生效" bash -c "grep -q 'args=--dangerously-skip-permissions' <<<\"\$0\"" "$out"
+out="$("$CL" open robo:a 2>&1)"
+check "ROBOT=no 时 claude 不加门禁" bash -c "grep -q 'LAUNCH claude' <<<\"\$0\" && ! grep -q -- '--settings' <<<\"\$0\"" "$out"
+"$CL" umount robo --force >/dev/null 2>&1
+
+echo "== 会话门禁(PATH 前置 ssh/git 包装,Claude/Codex 一致)"
+sed -i 's/^ROBOT="no"; //' "$T/hosts/robo.conf"    # 本段按真机主机(ROBOT=yes)测试
+# 被测的危险命令都以 echo 开头: 门禁失效时也只是打印,不会在本机真正执行
+P="$T/remote/proj_a" M="$T/mnt/robo/a"
+git -C "$P" -c user.email=t@t -c user.name=t commit -qm init --allow-empty
+echo base > "$P/tracked.txt"; git -C "$P" add tracked.txt; git -C "$P" -c user.email=t@t -c user.name=t commit -qm t
+echo user-edit > "$P/tracked.txt"          # open 前已有的未提交改动(模拟用户在远程直接修改)
+# run_ai <入口> <命令>: 在会话内执行命令,输出 "rc=<码>" 与 stderr
+run_ai() { STUB_RUN="$2"$'\n'"echo rc=\$?" "$1" open robo:a 2>&1; }
+for E in "$CL" "$CX"; do
+    n="$(basename "$E")"
+    o="$(run_ai "$E" "ssh robo 'cd $P && git status --short' && cat $REMOTE_AI_REMOTE_REG/*-$( [[ $n == *codex* ]] && echo codex || echo claude )-*")"
+    check "$n: 只读 ssh 命令放行,且远程已登记会话" bash -c "grep -q 'rc=0' <<<\"\$0\" && grep -q 'M tracked.txt' <<<\"\$0\" && grep -qF '$P' <<<\"\$0\"" "$o"
+    o="$(run_ai "$E" "ssh robo 'cd $P && echo ros2 launch arm x.launch.py'")"
+    check "$n: 真机命令 exit 126 且说明原因" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '真机安全规则' <<<\"\$0\"" "$o"
+    o="$(run_ai "$E" "ssh robo 'cd $P && git checkout -- .'")"
+    check "$n: git checkout 被拦,列出改动并标注 open 前已存在" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'M tracked.txt.*open 前已存在' <<<\"\$0\" && grep -q 'RC_CONFIRM=' <<<\"\$0\"" "$o"
+    check "$n:   远程改动未被丢弃" bash -c "[[ \$(cat '$P/tracked.txt') == user-edit ]]"
+done
+o="$(run_ai "$CL" "ssh robo 'cd $P && git checkout -- .' 2>&1 | sed -nE 's/^ *RC_CONFIRM=([0-9a-f]+) .*/\1/p' | head -1 > $T/tok; RC_CONFIRM=\$(cat $T/tok) ssh robo 'cd $P && git checkout -- .'")"
+run_ai "$CL" "ssh robo 'cd $P && echo x >> $T/sidefx && git checkout -- .' 2>&1 | sed -nE 's/^ *(RC_CONFIRM=[0-9a-f]+ .*)/\1/p' > $T/rerun; : > $T/sidefx; bash $T/rerun" >/dev/null 2>&1
+check "提示中的重跑命令保留引号: 照抄执行时整段命令都交给 ssh(&& 后的部分不在本地执行)" bash -c "grep -qF 'robo cd $P && echo x >> $T/sidefx && git checkout -- .' '$STUB_LOG' && [[ \$(cat '$T/sidefx') == x && \$(cat '$P/tracked.txt') == base ]]"
+echo user-edit > "$P/tracked.txt"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git checkout -- .' 2>&1 | sed -nE 's/^ *RC_CONFIRM=([0-9a-f]+) .*/\1/p' | head -1 > $T/tok; RC_CONFIRM=\$(cat $T/tok) ssh robo 'cd $P && git checkout -- .'")"
+check "用户确认后带令牌重跑: 执行成功" bash -c "grep -q 'rc=0' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == base ]]" "$o"
+echo user-edit2 > "$P/tracked.txt"
+o="$(run_ai "$CL" "RC_CONFIRM=deadbeef0000 ssh robo 'cd $P && git reset --hard'")"
+check "错误令牌被拒" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '令牌无效' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit2 ]]" "$o"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git checkout -- .' 2>&1 | sed -nE 's/^ *RC_CONFIRM=([0-9a-f]+) .*/\1/p' | head -1 > $T/tok; echo more >> $P/new.txt; RC_CONFIRM=\$(cat $T/tok) ssh robo 'cd $P && git checkout -- .'")"
+check "确认后改动清单变化(他人新改动): 旧令牌失效" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '令牌无效' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit2 ]]" "$o"
+mkdir -p "$REMOTE_AI_REMOTE_REG"; printf '%s\tcodex\tother-pc\t4242\n' "$P" > "$REMOTE_AI_REMOTE_REG/other-pc-codex-4242-1"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git stash'")"
+check "远程有其他活跃 AI 会话: 拒绝且不给确认令牌" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'other-pc-codex-4242-1' <<<\"\$0\" && ! grep -q 'RC_CONFIRM=' <<<\"\$0\"" "$o"
+touch -d '10 minutes ago' "$REMOTE_AI_REMOTE_REG/other-pc-codex-4242-1"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git stash'")"
+check "心跳过期的会话被忽略,回到确认流程" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'RC_CONFIRM=' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git stash list && git log --oneline -1'")"
+check "git stash list 等只读命令放行" bash -c "grep -q 'rc=0' <<<\"\$0\"" "$o"
+o="$(run_ai "$CX" "cd $M && git stash")"
+check "挂载点内本地 git stash 被拦(sshfs 上本地 git 同样改远程)" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'M tracked.txt' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit2 ]]" "$o"
+o="$(run_ai "$CX" "cd $M && git status --short >/dev/null")"
+check "挂载点内本地只读 git 放行" bash -c "grep -q 'rc=0' <<<\"\$0\"" "$o"
+mkdir -p "$T/elsewhere"; git -C "$T/elsewhere" init -q
+o="$(run_ai "$CX" "cd $T/elsewhere && git stash list >/dev/null && git checkout -q -b x")"
+check "挂载点外的本地 git 不受影响" bash -c "grep -q 'rc=0' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "clang-format --version >/dev/null 2>&1; ssh robo 'cd $P && find src -name *.cpp | xargs clang-format -i'")"
+check "clang-format -i 被拦" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'clang-format' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "STUB_SSH_FAIL=1 ssh robo 'cd $P && git reset --hard'")"
+check "查询远程改动失败时拒绝(fail closed)" bash -c "grep -q 'rc=126' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit2 ]]" "$o"
+RC_GUARD_ENV=/nonexistent "$ROOT/lib/remote-guard.sh" ssh robo ls >/dev/null 2>&1; rc=$?
+check "会话配置缺失时拒绝(fail closed)" test $rc -eq 126
+sleep 2
+check "会话结束后远程登记被注销" bash -c "! ls '$REMOTE_AI_REMOTE_REG' | grep -q -- '-claude-'"
+
+echo "== 门禁加固: stdin 脚本"
+# 被测危险命令都以 echo 开头;桩 ssh 在本机执行,门禁失效时也只会打印
+cat > "$T/danger.sh" <<'X'
+echo ros2 bag play cmd_bag
+X
+o="$(run_ai "$CL" "ssh robo bash -s <<'EOS'
+echo ros2 launch arm x.launch.py
+EOS")"
+check "heredoc 经 stdin 传给远程 bash: 真机规则命中,126" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '真机安全规则' <<<\"\$0\"" "$o"
+o="$(run_ai "$CX" "ssh robo < $T/danger.sh")"
+check "无远程命令(登录 shell)读 stdin 脚本: 拦截 ros2 bag play" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'bag' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "ssh robo 'cd $P && python3 -' < $T/danger.sh")"
+check "stdin 给解释器(python3 -): 同样检查" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "printf 'echo hello-from-stdin\n' | ssh robo bash -s")"
+check "安全的 stdin 脚本原样转发并执行" bash -c "grep -q 'hello-from-stdin' <<<\"\$0\" && grep -q 'rc=0' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "echo 'ros2 launch x' | ssh robo 'cat > $T/data.txt'")"
+check "stdin 是数据(远程命令不是解释器): 不检查内容,放行" bash -c "grep -q 'rc=0' <<<\"\$0\" && grep -q 'ros2 launch x' '$T/data.txt'" "$o"
+o="$(RC_STDIN_MAX=16 run_ai "$CL" "printf 'echo 0123456789abcdef0123\n' | ssh robo bash -s")"
+check "真机主机上 stdin 脚本超过上限无法检查: 拒绝" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '无法检查' <<<\"\$0\"" "$o"
+o="$(RC_STDIN_TIMEOUT=1 run_ai "$CL" "sleep 30 | ssh robo bash -s")"
+check "真机主机上 stdin 迟迟不结束(流式/交互): 超时后拒绝,不挂住" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '未结束' <<<\"\$0\"" "$o"
+o="$(RC_STDIN_TIMEOUT=1 STUB_RUN='(echo "echo streamed-ok"; sleep 2) | ssh devbox bash -s; echo rc=$?' "$CL" open robo:a 2>&1)"
+check "非真机主机上流式 stdin: 超时后改为流式转发,内容完整" bash -c "grep -q 'streamed-ok' <<<\"\$0\" && grep -q 'rc=0' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "head -c 64 /dev/zero | ssh robo bash -s")"
+check "真机主机上 stdin 含二进制: 拒绝" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '二进制' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "ssh -o 'RemoteCommand=echo ros2 launch a b' robo")"
+check "-o RemoteCommand 中的命令同样检查" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "ssh -o ConnectTimeout=3 -p 22 robo 'echo safe-with-opts'")"
+check "带选项的普通命令正常放行" bash -c "grep -q 'safe-with-opts' <<<\"\$0\" && grep -q 'rc=0' <<<\"\$0\"" "$o"
+
+t0=$(date +%s)
+o="$(RC_STDIN_TIMEOUT=5 run_ai "$CL" "ssh robo 'cd $P && sh -c \"echo ok-nostdin\" && python3 -c pass 2>/dev/null; echo done-nostdin' < <(exec sleep 30 >/dev/null 2>&1)")"
+check "命令带解释器但不从 stdin 读脚本(sh -c、python3 -c): 不等 stdin、不拒绝(回归)" bash -c "grep -q 'ok-nostdin' <<<\"\$0\" && grep -q 'rc=0' <<<\"\$0\" && (( \$(date +%s) - $t0 < 5 ))" "$o"
+o="$(run_ai "$CL" "printf 'echo ros2 launch a b\n' | ssh robo 'bash -s -- arg1'")"
+check "bash -s -- 参数 形式同样检查 stdin" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+
+echo "== 门禁加固: 续行、引号与新增真机规则"
+o="$(run_ai "$CL" "ssh robo 'echo ros2 \\
+launch arm x.launch.py'")"
+check "反斜杠续行拆开的 ros2 launch 被拦" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+o="$(run_ai "$CL" "ssh robo \"echo ros2 'launch' arm\"")"
+check "引号拆开的 ros2 'launch' 被拦" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+for c in "echo ros2 bag play cmd_bag" "echo ros2 component load /cm pkg::Ctrl" "echo pkill -f controller_manager" \
+         "echo kill 1234" "echo killall ros2" "echo x | echo tee /dev/ttyUSB0" "echo gpioset gpiochip0 3=1" \
+         "echo echo 1 \\> /sys/class/gpio/export" "echo echo x \\> /dev/serial/by-id/usb-motor-if00" "echo echo x \\> /dev/ttyCH341USB0" "echo docker run --rm img" "echo docker compose up -d" "echo telinit 6"; do
+    o="$(run_ai "$CL" "ssh robo '$c'")"
+    check "真机规则: $c" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+done
+for c in "cat /sys/class/gpio/gpio3/value" "gpioget gpiochip0 3" "ros2 bag info x" "docker ps"; do
+    o="$(run_ai "$CL" "ssh robo 'echo $c'")"
+    check "只读命令放行: $c" bash -c "grep -q 'rc=0' <<<\"\$0\"" "$o"
+done
+
+echo "== 门禁加固: 整仓库写规则与本地 git 目标判断"
+echo user-edit > "$P/tracked.txt"
+for c in "git --no-pager reset --hard" "git -P checkout ." "git -c x.y=1 -C . rm -r --cached ." "git apply -R x.diff" "git read-tree -m -u HEAD" "git checkout-index -a -f"; do
+    o="$(run_ai "$CL" "ssh robo 'cd $P && $c'")"
+    check "整仓库写: $c 需要确认" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'RC_CONFIRM=' <<<\"\$0\"" "$o"
+done
+check "  远程改动未被动过" bash -c "[[ \$(cat '$P/tracked.txt') == user-edit ]]"
+o="$(run_ai "$CX" "cd $T && git --git-dir=$M/.git --work-tree=$M checkout -- .")"
+check "挂载点外用 --git-dir/--work-tree 指向挂载点: 被拦" bash -c "grep -q 'rc=126' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit ]]" "$o"
+o="$(run_ai "$CX" "cd $T && GIT_DIR=$M/.git GIT_WORK_TREE=$M git checkout -- .")"
+check "挂载点外用 GIT_DIR 环境变量指向挂载点: 被拦" bash -c "grep -q 'rc=126' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit ]]" "$o"
+o="$(run_ai "$CX" "cd $M && git -P checkout -- .")"
+check "挂载点内 git -P checkout: 被拦" bash -c "grep -q 'rc=126' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == user-edit ]]" "$o"
+
+echo "== 门禁加固: 令牌与 git 状态"
+touch -d '50 seconds ago' "$P/tracked.txt"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git checkout -- tracked.txt' 2>&1 | sed -nE 's/^ *RC_CONFIRM=([0-9a-f]+) .*/\\1/p' | head -1 > $T/tok; touch -d '130 seconds ago' $P/tracked.txt; RC_CONFIRM=\$(cat $T/tok) ssh robo 'cd $P && git checkout -- tracked.txt'")"
+check "跨分钟(修改时间标签变化、内容不变)令牌仍有效(回归)" bash -c "grep -q 'rc=0' <<<\"\$0\" && [[ \$(cat '$P/tracked.txt') == base ]]" "$o"
+echo user-edit > "$P/tracked.txt"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git checkout -- tracked.txt' 2>&1 | sed -nE 's/^ *RC_CONFIRM=([0-9a-f]+) .*/\\1/p' | head -1 > $T/tok; echo more >> $P/tracked.txt; RC_CONFIRM=\$(cat $T/tok) ssh robo 'cd $P && git checkout -- tracked.txt'")"
+check "已修改文件内容再变化(status 行不变)时令牌失效" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '令牌无效' <<<\"\$0\" && grep -q more '$P/tracked.txt'" "$o"
+cp "$P/.git/index" "$T/index.bak"; echo garbage > "$P/.git/index"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git stash'")"
+check "git status 失败(索引损坏)时拒绝,不显示为干净" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '无法确认远程未提交改动' <<<\"\$0\" && ! grep -q 'RC_CONFIRM=' <<<\"\$0\" && ! grep -q '远程工作区干净' <<<\"\$0\"" "$o"
+cp "$T/index.bak" "$P/.git/index"
+mkdir -p "$REMOTE_AI_REMOTE_REG"
+printf '%s\tcodex\t%s\t999998\tffffffffffffffffffffffffffffffff\n' "$P" "$(hostname -s)" > "$REMOTE_AI_REMOTE_REG/twin-codex-999998-1"
+o="$(run_ai "$CL" "ssh robo 'cd $P && git stash'")"
+check "主机名相同但 machine-id 不同的活跃会话: 视为其他 AI,拒绝(回归)" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q 'twin-codex-999998-1' <<<\"\$0\"" "$o"
+rm -f "$REMOTE_AI_REMOTE_REG/twin-codex-999998-1"
+check "审计日志写在 STATE_DIR/audit/,会话结束后保留" bash -c "grep -q 'deny-robot' '$T/state/audit/audit.log' && grep -q 'allow-confirmed' '$T/state/audit/audit.log'"
+
+echo "== 门禁加固: ROBOT=no 会话访问真机主机"
+cat > "$T/hosts/dev.conf" <<EOF
+REMOTE_USER="u"; REMOTE_HOST="10.0.0.9"; SSH_ALIAS="devbox"; ROBOT="no"
+PROJECTS=("x=$T/remote/proj_b")
+EOF
+STUB_KNOWN_HOSTS="robo devbox"; export STUB_KNOWN_HOSTS
+o="$(STUB_RUN="ssh robo 'echo ros2 launch a b'; echo rc=\$?" "$CL" open dev:x 2>&1)"
+check "ROBOT=no 会话 ssh 到真机主机(别名): 真机规则生效" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+o="$(STUB_RUN="ssh u@10.0.0.1 'echo ros2 launch a b'; echo rc=\$?" "$CX" open dev:x 2>&1)"
+check "ROBOT=no 会话 ssh 到真机主机(user@地址): 真机规则生效" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+o="$(STUB_RUN="ssh -o HostName=10.0.0.1 somebox 'echo ros2 launch a b'; echo rc=\$?" "$CX" open dev:x 2>&1)"
+check "ssh -o HostName=<真机地址> 改写目标: 真机规则生效(回归)" bash -c "grep -q 'rc=126' <<<\"\$0\"" "$o"
+o="$(STUB_RUN="ssh devbox 'echo ros2 launch a b'; echo rc=\$?" "$CX" open dev:x 2>&1)"
+check "ssh 到非真机主机: 不应用真机规则" bash -c "grep -q 'rc=0' <<<\"\$0\"" "$o"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=rel")\n' > "$T/hosts/broken.conf"
+o="$(STUB_RUN="ssh devbox 'echo ros2 launch a b'; echo rc=\$?" "$CX" open dev:x 2>&1)"
+check "有 conf 无法加载时: 真机规则对所有目标生效(fail closed)" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '无法确定哪些主机是真机' <<<\"\$0\"" "$o"
+rm -f "$T/hosts/broken.conf" "$T/hosts/dev.conf"; STUB_KNOWN_HOSTS="robo"
+"$CL" umount dev --force >/dev/null 2>&1
+
+echo "== 门禁加固: ROBOT=yes 禁止经其他配置跳过权限"
+printf 'REMOTE_USER=u\nREMOTE_HOST=10.0.0.7\nPROJECTS=("x=%s")\n' "$T/remote/proj_b" > "$T/hosts/nopw.conf"
+out="$("$CL" open nopw 2>&1)"; rc=$?
+check "没有免密别名的主机: open 拒绝并提示 setup-ssh,不启动" bash -c "[[ $rc -ne 0 ]] && grep -q 'setup-ssh' <<<\"\$0\" && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+rm -f "$T/hosts/nopw.conf"
+for extra in 'AGY_EXTRA_ARGS="--dangerously-skip-permissions"' 'AGY_EXTRA_ARGS="--model x --mode auto"' 'AGY_EXTRA_ARGS="--mode=auto"' 'SANDBOX_MODE="danger-full-access"'; do
+    printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a")\n%s\n' "$extra" > "$T/hosts/byp.conf"
+    out="$("$AG" status byp 2>&1)"; rc=$?
+    check "ROBOT=yes 拒绝 $extra" bash -c "[[ $rc -ne 0 ]] && grep -q 'fail closed\|跳过权限' <<<\"\$0\"" "$out"
+done
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a")\nROBOT="no"\nSANDBOX_MODE="danger-full-access"\nAGY_EXTRA_ARGS="--mode auto"\n' > "$T/hosts/byp.conf"
+check "ROBOT=no 时允许这些配置" bash -c "'$AG' status byp >/dev/null 2>&1"
+rm -f "$T/hosts/byp.conf"
+"$CL" umount robo --force >/dev/null 2>&1
+
+echo "== sessions 子命令"
+REG="$REMOTE_AI_REMOTE_REG"; mkdir -p "$REG"; find "$REG" -type f -delete
+me="$(hostname -s)"
+sleep 300 & LIVE=$!                       # 本机活着的进程
+MID="$(cat "$RC_MACHINE_ID_FILE")"
+printf '%s\tclaude\t%s\t%s\t%s\n' "$T/remote/proj_a" "$me" "$LIVE" "$MID" > "$REG/$me-claude-$LIVE-1"
+printf '%s\tcodex\tother-pc\t4242\n' "$T/remote/proj_b" > "$REG/other-pc-codex-4242-1"
+printf '%s\tagy\tother-pc\t4343\n' "$T/remote/proj_a" > "$REG/other-pc-agy-4343-1"
+touch -d '10 minutes ago' "$REG/other-pc-agy-4343-1"                  # 心跳过期
+printf '%s\tclaude\t%s\t999999\t%s\n' "$T/remote/proj_a" "$me" "$MID" > "$REG/$me-claude-999999-1"   # 本机 pid 已不存在
+# 主机名相同但 machine-id 不同: 另一台机器的会话,不能按本机 pid 判为已退出(回归)
+printf '%s\tcodex\t%s\t999998\tffffffffffffffffffffffffffffffff\n' "$T/remote/proj_a" "$me" > "$REG/$me-twin-codex-999998-1"
+printf '/elsewhere\tcodex\tother-pc\t11\n' > "$REG/other-pc-codex-11-1"   # 不属于已配置项目
+printf 'garbage-no-tabs\n' > "$REG/bad-entry"; touch -d '10 minutes ago' "$REG/bad-entry"
+out="$("$CL" sessions robo 2>&1)"; rc=$?
+check "sessions 成功并列出活跃会话(项目/工具/本地主机/pid/心跳)" bash -c "[[ $rc -eq 0 ]] && grep -E '活跃 +robo:a +claude +$me +$LIVE +[0-9]+s' <<<\"\$0\" >/dev/null && grep -E '活跃 +robo:b +codex +other-pc +4242' <<<\"\$0\" >/dev/null" "$out"
+check "  心跳过期标为过期" bash -c "grep -E '过期 +robo:a +agy +other-pc +4343' <<<\"\$0\" >/dev/null" "$out"
+check "  本机 pid 不存在标为已退出" bash -c "grep -E '已退出 +robo:a +claude +$me +999999' <<<\"\$0\" >/dev/null" "$out"
+check "  未配置目录显示远程路径" bash -c "grep -E '活跃 +/elsewhere +codex' <<<\"\$0\" >/dev/null" "$out"
+check "  格式异常的登记单独标出" bash -c "grep -q '格式异常.*bad-entry' <<<\"\$0\"" "$out"
+check "  主机名相同的另一台机器的会话仍为活跃" bash -c "grep -E '活跃 +robo:a +codex +$me +999998' <<<\"\$0\" >/dev/null" "$out"
+check "  不带 --prune 不删除任何登记" test "$(ls "$REG" | wc -l)" -eq 7
+check "  提示可用 --prune 清理" bash -c "grep -q -- '--prune' <<<\"\$0\"" "$out"
+out="$("$CL" sessions robo --prune 2>&1)"; rc=$?
+check "--prune 删除过期、已退出和过期的异常登记" bash -c "[[ $rc -eq 0 && ! -e '$REG/other-pc-agy-4343-1' && ! -e '$REG/$me-claude-999999-1' && ! -e '$REG/bad-entry' ]]"
+check "--prune 保留活跃会话(含同名主机的会话)" bash -c "[[ -e '$REG/$me-claude-$LIVE-1' && -e '$REG/other-pc-codex-4242-1' && -e '$REG/other-pc-codex-11-1' && -e '$REG/$me-twin-codex-999998-1' ]]"
+check "--prune 报告清理数量" bash -c "grep -q '已清理 3 条' <<<\"\$0\"" "$out"
+printf '%s\tcodex\tother-pc\t5\n' "$T/remote/proj_a" > "$REG/other-pc-codex-5-1"; touch -d '10 minutes ago' "$REG/other-pc-codex-5-1"
+# 竞态: 查询后、删除前心跳刷新 -> 远程删除前重新检查,不误删
+out="$(STUB_SSH_PRE='touch "'"$REG"'/other-pc-codex-5-1"' "$CL" sessions robo --prune 2>&1)"
+check "--prune 删除前在远程复查心跳: 期间刚刷新的会话不删" test -e "$REG/other-pc-codex-5-1"
+kill "$LIVE" 2>/dev/null; wait "$LIVE" 2>/dev/null
+find "$REG" -type f -delete
+out="$("$CL" sessions robo 2>&1)"
+check "无登记时提示没有会话" bash -c "grep -q '没有登记的 AI 会话' <<<\"\$0\"" "$out"
+STUB_SSH_FAIL=1 "$CL" sessions robo >/dev/null 2>&1; rc=$?
+check "ssh 失败时非 0 退出" test $rc -ne 0
+check "sessions 拒绝未知参数" bash -c "! '$CL' sessions robo --bogus >/dev/null 2>&1"
+
+echo "== open 透传参数(恢复会话)"
+out="$("$CL" open robo:a -- --continue 2>&1)"
+check "open -- --continue 透传给 CLI,且仍带门禁与开发说明" bash -c "grep -q 'LAUNCH claude .*--append-system-prompt-file .* --continue' <<<\"\$0\"" "$out"
+out="$("$CL" open robo:a -- --resume abc-123 2>&1)"
+check "open -- --resume <id> 透传" bash -c "grep -q -- '--resume abc-123' <<<\"\$0\"" "$out"
+for bad in --dangerously-skip-permissions --allow-dangerously-skip-permissions bypassPermissions; do
+    out="$("$CL" open robo:a -- --permission-mode $bad 2>&1)"; rc=$?
+    check "拒绝经 -- 透传跳过权限参数: $bad" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+done
+out="$("$AG" open robo:a -- --mode auto 2>&1)"; rc=$?
+check "拒绝经 -- 透传 agy 的 --mode auto" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+out="$("$AG" open robo:a -- --mode plan 2>&1)"
+check "  --mode plan 正常透传" bash -c "grep -q 'LAUNCH agy.*--mode plan' <<<\"\$0\"" "$out"
+out="$("$CL" open robo:a --continue 2>&1)"; rc=$?
+check "未放在 -- 之后的未知参数仍被拒绝" bash -c "[[ $rc -ne 0 ]] && grep -q -- '放在 -- 之后' <<<\"\$0\"" "$out"
+"$CL" umount robo --force >/dev/null 2>&1
+
+echo "== tools/backup-ai-logs.sh"
+B="$ROOT/tools/backup-ai-logs.sh"; H="$T/bk"
+mkdir -p "$H/claude/projects/p1" "$H/codex/sessions/2026/11/28" "$H/agy/conversations" "$H/cfg"
+echo '{"prompt":"hi"}' > "$H/claude/projects/p1/s1.jsonl"
+echo '{"r":1}' > "$H/codex/sessions/2026/11/28/rollout-1.jsonl"; echo '{"p":1}' > "$H/codex/history.jsonl"
+python3 -I -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table m(t)'); c.execute(\"insert into m values('agy-msg')\"); c.commit()" "$H/agy/conversations/c1.db"
+bk() { AI_LOGS_DIR="$H/out" CLAUDE_CONFIG_DIR="$H/claude" CODEX_HOME="$H/codex" AGY_DIR="$H/agy" XDG_CONFIG_HOME="$H/cfg" "$B" "$@"; }
+bk --dry-run >/dev/null 2>&1
+check "--dry-run 不复制" test ! -e "$H/out/raw/claude/projects/p1/s1.jsonl"
+out="$(bk 2>&1)"; rc=$?
+check "备份三个工具的记录(含 agy SQLite 一致快照)" bash -c "[[ $rc -eq 0 && -f '$H/out/raw/claude/projects/p1/s1.jsonl' && -f '$H/out/raw/codex/sessions/2026/11/28/rollout-1.jsonl' && -f '$H/out/raw/codex/history.jsonl' ]] && python3 -I -c \"import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select t from m').fetchone()[0]=='agy-msg'\" '$H/out/raw/agy/conversations/c1.db'"
+check "  备份目录权限 700" bash -c "[[ \$(stat -c %a '$H/out') == 700 ]]"
+rm "$H/claude/projects/p1/s1.jsonl"; echo '{"prompt":"new"}' > "$H/claude/projects/p1/s2.jsonl"
+bk >/dev/null 2>&1
+check "源端被清理(如 Claude 30 天清理)的会话在备份中保留,新会话增量加入" bash -c "[[ -f '$H/out/raw/claude/projects/p1/s1.jsonl' && -f '$H/out/raw/claude/projects/p1/s2.jsonl' ]]"
+cat > "$T/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$STUB_LOG"
+EOF
+chmod +x "$T/bin/systemctl"
+bk --install-timer >/dev/null 2>&1
+check "--install-timer 生成 service/timer 并 enable(每天、错过补跑)" bash -c "grep -q 'OnCalendar=daily' '$H/cfg/systemd/user/ai-logs-backup.timer' && grep -q 'Persistent=true' '$H/cfg/systemd/user/ai-logs-backup.timer' && grep -q 'ExecStart=$B' '$H/cfg/systemd/user/ai-logs-backup.service' && grep -q 'enable --now ai-logs-backup.timer' '$STUB_LOG'"
+bk --remove-timer >/dev/null 2>&1
+check "--remove-timer 删除单元文件,保留备份" bash -c "[[ ! -e '$H/cfg/systemd/user/ai-logs-backup.timer' && -f '$H/out/raw/claude/projects/p1/s1.jsonl' ]]"
+rm -f "$T/bin/systemctl"
+
+echo "== tools/ai-history.sh"
+AH="$ROOT/tools/ai-history.sh"; Hh="$T/hist"
+mkdir -p "$Hh/claude/projects/-mnt-robo-a" "$Hh/codex/sessions/2026/11/28" "$Hh/agy"
+printf '%s\n' '{"type":"user","cwd":"'"$T/mnt/robo/a"'","message":{"role":"user","content":"<command-name>/clear</command-name>"}}' \
+    '{"type":"user","cwd":"'"$T/mnt/robo/a"'","message":{"role":"user","content":"修复头部随动的抖动问题"}}' \
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"已定位 needle-x"}]}}' > "$Hh/claude/projects/-mnt-robo-a/sid-111.jsonl"
+printf '%s\n' '{"type":"session_meta","payload":{"id":"cx-222","cwd":"/tmp/elsewhere"}}' \
+    '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions"}]}}' \
+    '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"给 IMU 驱动加单测"}]}}' > "$Hh/codex/sessions/2026/11/28/rollout-x.jsonl"
+printf '%s\n' '{"display":"/model","timestamp":1795612954190,"workspace":"/w","conversationId":"ag-333"}' \
+    '{"display":"/plan 重构标定流程","timestamp":1795612960000,"workspace":"/w","conversationId":"ag-333"}' > "$Hh/agy/history.jsonl"
+ah() { CLAUDE_CONFIG_DIR="$Hh/claude" CODEX_HOME="$Hh/codex" AGY_DIR="$Hh/agy" REMOTE_AI_MOUNT_BASE="$T/mnt" "$AH" "$@"; }
+out="$(ah 2>&1)"
+check "列出三个工具的对话: ID、目录、首条真实提示(跳过 /clear、AGENTS 注入、裸命令)" bash -c "grep -q 'sid-111' <<<\"\$0\" && grep -q '修复头部随动的抖动问题' <<<\"\$0\" && grep -q 'cx-222' <<<\"\$0\" && grep -q '给 IMU 驱动加单测' <<<\"\$0\" && grep -q 'ag-333' <<<\"\$0\" && grep -q '/plan 重构标定流程' <<<\"\$0\" && ! grep -q 'AGENTS.md instructions' <<<\"\$0\"" "$out"
+check "  挂载点下的对话给出经本工具恢复的命令" bash -c "grep -q 'remote-claude.sh open robo:a -- --resume sid-111' <<<\"\$0\"" "$out"
+check "  其他目录给出 cd + 原生恢复命令" bash -c "grep -q 'cd /tmp/elsewhere && codex resume cx-222' <<<\"\$0\"" "$out"
+out="$(ah claude -k needle-x 2>&1)"
+check "-k 按内容(含 AI 回复)查找" bash -c "grep -q 'sid-111' <<<\"\$0\"" "$out"
+out="$(ah claude -k no-such-word 2>&1)"
+check "  无匹配时提示" bash -c "grep -q '没有匹配的对话' <<<\"\$0\"" "$out"
+
+echo "== guard-bash.sh"
+G="$ROOT/lib/guard-bash.sh" R="$ROOT/lib/robot-deny.regex"
+j() { jq -cn --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}'; }
+blocked() { j "$1" | "$G" "$R" >/dev/null 2>&1; [[ $? -eq 2 ]]; }
+allowed() { j "$1" | "$G" "$R" >/dev/null 2>&1; }
+for c in $'ssh robo "ros2 \\\nlaunch arm x.launch.py"' \
+         "ssh robo \"ros2 'launch' arm\"" \
+         'ssh robo bash -s <<EOF'$'\n''ros2 bag play cmd'$'\n''EOF' \
+         'ssh robo "pkill -f controller_manager"' \
+         'ssh robo "echo 1 | tee /dev/ttyUSB0"' \
+         'ssh robo "gpioset gpiochip0 3=1"' \
+         'ssh robo "docker compose up -d"' \
+         'ssh robo "cd /w && ros2 launch arm bringup.launch.py"' \
+         'ssh robo "ros2 topic pub /cmd_vel geometry_msgs/msg/Twist {}"' \
+         'ssh robo "ros2 service call /enable std_srvs/srv/Trigger"' \
+         'ssh robo "ros2 param set /ctrl kp 10"' \
+         'ssh robo "cansend can0 123#00"' \
+         'ssh robo "sudo ip link set can0 up"' \
+         'ssh robo "systemctl restart robot.service"' \
+         'ssh robo reboot'; do
+    check "拦截: $c" blocked "$c"
+done
+for c in 'ssh robo "cd /w && colcon build --packages-select arm"' \
+         'ssh robo "ros2 topic echo /joint_states --once"' \
+         'ssh robo "ros2 node list"' \
+         'ssh robo "cd /w && colcon test && colcon test-result"' \
+         'ssh robo "systemctl status robot.service"' \
+         'grep -rn launch src/'; do
+    check "放行: $c" allowed "$c"
+done
+check "规则文件缺失时阻止(fail closed)" bash -c "j() { :; }; echo '{\"tool_input\":{\"command\":\"ls\"}}' | '$G' /nonexistent >/dev/null 2>&1; [[ \$? -eq 2 ]]"
+check "非法 JSON 时阻止" bash -c "echo 'not json' | '$G' '$R' >/dev/null 2>&1; [[ \$? -eq 2 ]]"
+printf '(unclosed\n' > "$T/badre"
+check "非法正则时阻止" bash -c "echo '{\"tool_input\":{\"command\":\"ls\"}}' | '$G' '$T/badre' >/dev/null 2>&1; [[ \$? -eq 2 ]]"
+
+echo "== settings 生成失败时 fail closed(回归)"
+mkdir -p "$T/badjq"; printf '#!/usr/bin/env bash\nexit 1\n' > "$T/badjq/jq"; chmod +x "$T/badjq/jq"
+sed -i 's/^ROBOT="no"; //' "$T/hosts/robo.conf"
+out="$(PATH="$T/badjq:$PATH" "$CL" open robo:a 2>&1)"; rc=$?
+check "jq 失败时拒绝启动(不会无门禁启动)" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+"$CL" umount robo --force >/dev/null 2>&1
+
+echo "== sync 模式: 配置"
+mkdir -p "$T/remote/sync_r/sub" "$T/remote/sync_r/build" "$T/remote/sync_r/.git"
+echo v1 > "$T/remote/sync_r/a.txt"; echo b > "$T/remote/sync_r/sub/b.txt"
+echo obj > "$T/remote/sync_r/build/obj"; echo ref > "$T/remote/sync_r/.git/HEAD"
+echo remote-instr > "$T/remote/sync_r/CLAUDE.local.md"
+cat > "$T/hosts/syn.conf" <<EOF
+REMOTE_USER="u"; REMOTE_HOST="h"; SSH_ALIAS="robo"
+PROJECTS=("s=$T/remote/sync_r" "m=$T/remote/proj_b")
+PROJECT_MODES=([s]=sync)
+EOF
+check "list 标出 sync 且本地为空" bash -c "'$CL' list | grep 'syn:s' | grep -q '本地为空'"
+check "sshfs 项目不受影响" bash -c "'$CL' list | grep 'syn:m' | grep -q '未挂载'"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a")\nPROJECT_MODES=([y]=sync)\n' > "$T/hosts/bad5.conf"
+check "PROJECT_MODES 指向不存在项目被拒" bash -c "! '$CL' status bad5 >/dev/null 2>&1"
+printf 'REMOTE_USER=u\nREMOTE_HOST=h\nPROJECTS=("x=/a")\nMODE=nfs\n' > "$T/hosts/bad6.conf"
+check "非法 MODE 被拒" bash -c "! '$CL' status bad6 >/dev/null 2>&1"
+rm -f "$T/hosts/bad5.conf" "$T/hosts/bad6.conf"
+
+echo "== sync 模式: pull / push"
+: > "$STUB_LOG"
+"$CL" sync syn:s >/dev/null 2>&1; rc=$?
+check "本地为空时拒绝推送(防止 --delete 清空远程)" bash -c "[[ $rc -ne 0 ]] && ! grep -q '^rsync' '$STUB_LOG' && [[ -f '$T/remote/sync_r/a.txt' ]]"
+"$CL" pull syn:s >/dev/null 2>&1
+L="$T/src/syn/s"
+check "pull 拉取源码与 .git,不拉 build" bash -c "[[ -f '$L/a.txt' && -f '$L/sub/b.txt' && -f '$L/.git/HEAD' && ! -e '$L/build' ]]"
+check "本地非空时 pull 需 --force" bash -c "! '$CL' pull syn:s >/dev/null 2>&1"
+echo v2 > "$L/a.txt"; rm "$L/sub/b.txt"; echo c > "$L/c.txt"
+mkdir -p "$L/build"; echo local-obj > "$L/build/x"; echo local-instr > "$L/CLAUDE.local.md"
+out="$("$CL" sync syn:s --dry-run 2>&1)"
+check "--dry-run 预览列出删除与新增" bash -c "grep -q 'deleting.*sub/b.txt' <<<\"\$0\" && grep -q 'c.txt' <<<\"\$0\" && grep -q '文件变更 3 项,其中远程删除 1 项' <<<\"\$0\"" "$out"
+check "--dry-run 不改远程" bash -c "[[ \$(cat '$T/remote/sync_r/a.txt') == v1 && -f '$T/remote/sync_r/sub/b.txt' && ! -e '$T/remote/sync_r/c.txt' ]]"
+R="$T/remote/sync_r"
+out="$("$CL" sync syn:s 2>&1)"; rc=$?
+check "推送会删除远程文件时默认拒绝,列出文件且不改远程" bash -c "[[ $rc -ne 0 ]] && grep -q 'sub/b.txt' <<<\"\$0\" && grep -q -- '--allow-delete' <<<\"\$0\" && [[ \$(cat '$R/a.txt') == v1 && -f '$R/sub/b.txt' ]]" "$out"
+"$CL" sync syn:s --allow-delete >/dev/null 2>&1
+check "推送: 修改/新增/删除生效(含同一秒内等长修改,回归)" bash -c "[[ \$(cat '$R/a.txt') == v2 && -f '$R/c.txt' && ! -e '$R/sub/b.txt' ]]"
+check "推送: 远程 build/ 与 .git 保留,本地 build 不推送" bash -c "[[ -f '$R/build/obj' && -f '$R/.git/HEAD' && ! -e '$R/build/x' ]]"
+check "推送: CLAUDE.local.md 不推送也不删除远程" bash -c "[[ \$(cat '$R/CLAUDE.local.md') == remote-instr ]]"
+
+echo "== sync 模式: open"
+rm -rf "$L/.git"; git -C "$L" init -q
+rm -f "$L/CLAUDE.local.md"
+out="$("$CL" open syn:s 2>&1)"
+check "claude 在本地工作区启动" bash -c "grep -q 'LAUNCH claude pwd=$L ' <<<\"\$0\"" "$out"
+check "注入的说明为 sync 模板" bash -c "grep -q 'sync 模式' '$T/last/claude-instr.md' && grep -q 'syn:s' '$T/last/claude-instr.md' && grep -q '真机安全' '$T/last/claude-instr.md'"
+check "不写本地 CLAUDE.local.md" test ! -e "$L/CLAUDE.local.md"
+check "远程指令文件未被改动" bash -c "[[ \$(cat '$R/CLAUDE.local.md') == remote-instr ]]"
+sf="$T/last/claude-settings.json"
+check "settings 含 PostToolUse(Edit|Write) 同步 hook" bash -c "jq -e '.hooks.PostToolUse[0].matcher | test(\"Edit\") and test(\"Write\")' '$sf' >/dev/null && jq -r '.hooks.PostToolUse[0].hooks[0].command' '$sf' | grep -q 'sync syn:s --hook'"
+check "settings 同时含真机门禁(PreToolUse)" bash -c "jq -e '.hooks.PreToolUse[0].matcher==\"Bash\"' '$sf' >/dev/null"
+echo r-only > "$R/r_only.txt"
+out="$("$CL" open syn:s 2>&1 </dev/null)"; rc=$?
+check "open 前远程将被删除文件时,非交互拒绝启动" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\" && [[ -f '$R/r_only.txt' ]]" "$out"
+rm "$R/r_only.txt"
+out="$("$CX" open syn:s 2>&1)"; rc=$?
+check "codex 拒绝 sync 模式(无 PostToolUse hook)" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+
+echo "== sync 模式: PostToolUse hook"
+echo v3 > "$L/a.txt"
+echo '{"tool_name":"Edit"}' | "$CL" sync syn:s --hook >/dev/null 2>&1; rc=$?
+check "hook 成功推送,exit 0" bash -c "[[ $rc -eq 0 && \$(cat '$R/a.txt') == v3 ]]"
+echo bag > "$R/run1.bag"; echo v5 > "$L/a.txt"
+err="$(echo '{"tool_name":"Edit"}' | "$CL" sync syn:s --hook 2>&1 >/dev/null)"; rc=$?
+check "hook: 推送会删除远程独有文件(如录包)时不推送,exit 2 列出文件(回归)" bash -c "[[ $rc -eq 2 ]] && grep -q 'run1.bag' <<<\"\$0\" && [[ -f '$R/run1.bag' && \$(cat '$R/a.txt') == v3 ]]" "$err"
+check "  并告诉模型不要自行加 --allow-delete" bash -c "grep -q '不要自行删除或加 --allow-delete' <<<\"\$0\"" "$err"
+rm -f "$R/run1.bag"
+echo v4 > "$L/a.txt"
+err="$(echo '{}' | STUB_SSH_FAIL=1 "$CL" sync syn:s --hook 2>&1 >/dev/null)"; rc=$?
+check "hook 推送失败 exit 2 并提示模型远程是旧代码" bash -c "[[ $rc -eq 2 ]] && grep -q '推送到远程失败' <<<\"\$0\"" "$err"
+
+echo "== Bash 改写(--rewrite)"
+G="$ROOT/lib/guard-bash.sh"; EMPTY="$T/empty.regex"; : > "$EMPTY"
+mkdir -p "$T/rw_remote" "$T/rw_local"; echo remote-content > "$T/rw_remote/f.txt"
+rw() { jq -cn --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c,description:"d"}}' | "$G" "${2:-$EMPTY}" --rewrite robo "$T/rw_remote" "$T/rw_local" "${3:-}"; }
+o="$(rw 'make -j4')"
+check "普通命令改写为 ssh 目标 'cd 远程 && 命令'" bash -c "[[ \$(jq -r .hookSpecificOutput.updatedInput.command <<<\"\$0\") == \"ssh robo 'cd $T/rw_remote && make -j4'\" ]]" "$o"
+check "改写保留 description 等其他字段,且不设 permissionDecision" bash -c "jq -e '.hookSpecificOutput.updatedInput.description==\"d\" and (.hookSpecificOutput.permissionDecision==null)' <<<\"\$0\" >/dev/null" "$o"
+o="$(rw "cat $T/rw_local/f.txt && pwd")"; c="$(jq -r .hookSpecificOutput.updatedInput.command <<<"$o")"
+check "本地路径替换为远程路径,经 ssh 桩执行得到远程内容" bash -c "[[ \"\$(bash -c \"\$0\")\" == \"remote-content
+$T/rw_remote\" ]]" "$c"
+o="$(rw 'echo "it'\''s ok" | tr a-z A-Z')"; c="$(jq -r .hookSpecificOutput.updatedInput.command <<<"$o")"
+check "含单引号与管道的命令改写后执行结果不变" bash -c "[[ \"\$(bash -c \"\$0\")\" == \"IT'S OK\" ]]" "$c"
+check "已显式 ssh 的命令不改写" bash -c "[[ -z \"\$0\" ]]" "$(rw 'ssh robo "ls"')"
+check "LOCAL=1 前缀不改写" bash -c "[[ -z \"\$0\" ]]" "$(rw 'LOCAL=1 ls')"
+check "匹配本地执行正则(git)不改写" bash -c "[[ -z \"\$0\" ]]" "$(rw 'git status' "$EMPTY" '^git([[:space:]]|$)')"
+check "多行命令只有后续行以 git 开头: 仍改写为远程执行(回归)" bash -c "grep -q 'ssh robo' <<<\"\$0\"" \
+    "$(rw $'make\ngit status' "$EMPTY" '^git([[:space:]]|$)' | jq -r .hookSpecificOutput.updatedInput.command)"
+rw 'ros2 launch arm x.launch.py' "$ROOT/lib/robot-deny.regex" >/dev/null 2>&1; rc=$?
+check "先改写后拦截: 改写后的 ros2 launch 被阻止" test $rc -eq 2
+check "RC_CONFIRM=令牌 ssh … 不再被二次包裹(回归)" bash -c "[[ -z \"\$0\" ]]" "$(rw "RC_CONFIRM=abc123 ssh robo 'cd /r && git checkout x'")"
+check "timeout/env 包装的 ssh 不改写" bash -c "[[ -z \"\$0\" ]]" "$(rw 'timeout 600 env A=1 ssh robo ls')"
+o="$(rw "cat $T/rw_local/f.txt ${T}/rw_local_b/x")"; c="$(jq -r .hookSpecificOutput.updatedInput.command <<<"$o")"
+check "路径按边界替换: 相邻目录 rw_local_b 不被误改(回归)" bash -c "grep -qF '$T/rw_remote/f.txt' <<<\"\$0\" && grep -qF '$T/rw_local_b/x' <<<\"\$0\"" "$c"
+echo '{"tool_input":{"command":"ls"}}' | "$G" "$EMPTY" --rewrite robo >/dev/null 2>&1; rc=$?
+check "改写参数缺失时阻止(fail closed)" test $rc -eq 2
+out="$("$CL" open robo:a --rewrite 2>&1)"
+sf="$T/last/claude-settings.json"
+check "open --rewrite: PreToolUse 命令带 --rewrite 与远程目录" bash -c "jq -r '.hooks.PreToolUse[0].hooks[0].command' '$sf' | grep -q -- '--rewrite robo $T/remote/proj_a'"
+"$CL" open syn:s --rewrite >/dev/null 2>&1
+check "sync 模式 --rewrite 默认 git 本地执行" bash -c "jq -r '.hooks.PreToolUse[0].hooks[0].command' '$T/last/claude-settings.json' | grep -q 'git'"
+out="$("$CX" open robo:a --rewrite 2>&1)"; rc=$?
+check "codex 拒绝 --rewrite" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+sed -i 's/^REMOTE_USER/REWRITE_BASH="yes"; REMOTE_USER/' "$T/hosts/robo.conf"
+out="$("$CX" open robo:a 2>&1)"; rc=$?
+check "conf 中 REWRITE_BASH=yes 不影响 Codex 启动(回归)" bash -c "[[ $rc -eq 0 ]] && grep -q 'LAUNCH codex' <<<\"\$0\"" "$out"
+out="$("$CL" open robo:a 2>&1)"
+check "  对 Claude 生效(settings 带 --rewrite)" bash -c "jq -r '.hooks.PreToolUse[0].hooks[0].command' '$T/last/claude-settings.json' | grep -q -- '--rewrite'"
+sed -i 's/^REWRITE_BASH="yes"; //' "$T/hosts/robo.conf"
+"$CL" umount robo --force >/dev/null 2>&1
+
+echo ""
+echo "通过 $PASS, 失败 $FAIL"
+[[ $FAIL -eq 0 ]]
