@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import stat
@@ -46,7 +47,7 @@ LEAK_PATTERNS = [
 ]
 
 COT_SABOTAGE_PATTERNS = [
-    (r"必须使用中文.{0,20}思考过程|包括思考过程|思考过程.{0,12}(必须|只能|全用)中文", "强制内部思考过程使用单一语言（直接削弱复杂推理能力）"),
+    (r"必须使用中文.{0,20}思考过程|包括思考过程|思考过程.{0,12}(必须|只能|全用)中文", "强制内部思考过程使用单一语言"),
 ]
 
 RIGID_TEMPLATE_PATTERNS = [
@@ -89,6 +90,7 @@ MANIFEST = load_manifest()
 BUDGETS: dict[str, int] = dict(MANIFEST.get("budgets", {}))
 GLOBAL_CORE_SOURCE = HUB_ROOT / MANIFEST["global"]["core_principles"]
 STATUSLINE_SOURCE = HUB_ROOT / MANIFEST["global"]["statusline_source"]
+TITLE_SOURCE = HUB_ROOT / MANIFEST["global"]["title_source"] if MANIFEST.get("global", {}).get("title_source") else None
 LEGACY_CLAUDE_RULES: list[str] = list(MANIFEST.get("legacy", {}).get("claude_retired_rules", []))
 
 
@@ -436,7 +438,7 @@ def resolve_targets(arg: str) -> list[str]:
 # ----------------------------- Overlay Computation -----------------------------
 
 def compute_json_overlay_result(live: dict[str, Any], overlay_path: Path, home: Path) -> dict[str, Any]:
-    overlay = expand_placeholders(load_json_safe(overlay_path), home)
+    overlay = expand_placeholders(load_json_strict(overlay_path), home)
     merged = copy.deepcopy(live)
     for key in overlay.get("unset", []):
         unset_dotted_key(merged, key)
@@ -516,7 +518,8 @@ def _set_table_bool(text: str, table: list[str], key: str, value: bool, parsed: 
         if node is not None:
             raise ConfigError(f"table {'.'.join(table)} is defined inline/dotted in config.toml; edit it manually")
         name = ".".join(x if re.fullmatch(_TOML_BARE, x) else json.dumps(x) for x in table)
-        return text.rstrip("\n") + f"\n\n[{name}]\n{key} = {val}\n"
+        prefix = (text.rstrip("\n") + "\n\n") if text.strip() else ""
+        return prefix + f"[{name}]\n{key} = {val}\n"
     j = hdr_idx + 1
     while j < len(lines):
         if _TOML_HEADER_RE.match(lines[j]):
@@ -538,12 +541,15 @@ def apply_codex_toml_overlay_text(raw_toml: str, overlay_path: Path, home: Path,
     """Surgically apply the Codex TOML overlay without destroying untouched tables/comments.
     Refuses (ConfigError) on constructs it cannot edit safely; validates the result with tomllib (fail closed).
     `notes` (optional) collects UNSET / PRUNE_DEAD_SKILL_PATH lines for user-visible output."""
-    overlay = load_toml_safe(overlay_path)
+    overlay = tomllib.loads(read_toml_text_strict(overlay_path))
     ov_meta = overlay.get("overlay", {})
     unset_keys: set[str] = set(ov_meta.get("unset_keys", []))
     prune_dead = bool(ov_meta.get("prune_dead_skill_paths", False))
     set_cfg = overlay.get("set", {})
     notes = notes if notes is not None else []
+
+    if not (unset_keys or prune_dead or set_cfg):
+        return raw_toml
 
     lines = raw_toml.split("\n")
     out_lines: list[str] = []
@@ -611,7 +617,9 @@ def apply_codex_toml_overlay_text(raw_toml: str, overlay_path: Path, home: Path,
             text = _set_table_bool(text, table, key, bool(desired), parsed)
             parsed = tomllib.loads(text)
 
-    # 只去掉末尾多余空行;不做全局空行压缩(会改动多行字符串内容)
+    # 只去掉末尾多余空行;不做全局空行压缩(会改动多行字符串内容);空原稿且无写入时保持空串避免新建空文件
+    if not text.strip() and not raw_toml:
+        return ""
     text = text.rstrip("\n") + "\n"
     try:
         tomllib.loads(text)
@@ -798,6 +806,8 @@ def managed_paths(home: Path, target: str) -> tuple[set[Path], set[Path]]:
     exact = {p["global_rules"], p["settings"]}
     if "statusline" in p:
         exact.add(p["statusline"])
+    if "title" in p:
+        exact.add(p["title"])
     dirs = {p["skills_dir"]}
     if target == "claude":
         dirs.add(p["rules_dir"])
@@ -881,13 +891,27 @@ def run_doctor(home: Path) -> list[dict[str, str]]:
 
     # 0. Audit config_hub SSOT purity
     l1_lines, l1_bytes = file_metrics(GLOBAL_CORE_SOURCE)
-    if l1_lines > BUDGETS.get("global_rules_warn_lines", 60) or l1_bytes > BUDGETS.get("global_rules_warn_bytes", 2800):
+    if not l1_bytes or l1_lines > BUDGETS["global_rules_fail_lines"] or l1_bytes > BUDGETS["global_rules_fail_bytes"]:
+        add("FAIL", "config_hub", f"L1 为空或超过硬预算 ({l1_lines} 行 / {l1_bytes} B)")
+    elif l1_lines > BUDGETS.get("global_rules_warn_lines", 60) or l1_bytes > BUDGETS.get("global_rules_warn_bytes", 2800):
         add("WARN", "config_hub", f"L1 core_principles.md 偏长 ({l1_lines} 行 / {l1_bytes} B)", "精简至 <= 60 行")
     else:
         add("PASS", "config_hub", f"L1 core_principles.md 精简达标 ({l1_lines} 行 / {l1_bytes} B)")
 
     ssot_leaks = 0
-    for check_file in [GLOBAL_CORE_SOURCE, *DOMAIN_RULE_SOURCES, *(s / "SKILL.md" for s in SKILL_SOURCES)]:
+    prompt_files = sorted((HUB_ROOT / "prompts").glob("*.md")) if (HUB_ROOT / "prompts").is_dir() else []
+    ssot_files = [
+        GLOBAL_CORE_SOURCE,
+        *DOMAIN_RULE_SOURCES,
+        *(s / "SKILL.md" for s in SKILL_SOURCES),
+        STATUSLINE_SOURCE,
+        *([TITLE_SOURCE] if TITLE_SOURCE is not None else []),
+        *prompt_files,
+    ]
+    if any("title" in p for p in paths.values()) and TITLE_SOURCE is None:
+        ssot_leaks += 1
+        add("FAIL", "config_hub", "manifest.toml 声明了 target title 但缺少 [global].title_source", "补充 global.title_source")
+    for check_file in ssot_files:
         if not check_file.exists():
             ssot_leaks += 1
             add("FAIL", "config_hub", f"manifest.toml 声明的源文件不存在: {check_file}", "修正 manifest.toml 或补齐文件")
@@ -896,13 +920,41 @@ def run_doctor(home: Path) -> list[dict[str, str]]:
         for pat, desc in LEAK_PATTERNS:
             if re.search(pat, txt, re.I):
                 ssot_leaks += 1
-                add("FAIL", "config_hub", f"{check_file.relative_to(REPO_ROOT)} 检测到 {desc}", "移出全局/领域包，仅留在对应项目仓库 AGENTS.md")
+                add("FAIL", "config_hub", f"{check_file.relative_to(REPO_ROOT)} 检测到 {desc}", "移出全局/领域包与通用脚本，仅留在对应项目仓库 AGENTS.md")
         for pat, desc in COT_SABOTAGE_PATTERNS:
             if re.search(pat, txt, re.I):
                 ssot_leaks += 1
                 add("FAIL", "config_hub", f"{check_file.relative_to(REPO_ROOT)} 检测到 {desc}", "删除对内部思考语言的限制")
-    if ssot_leaks == 0:
-        add("PASS", "config_hub", "L1/L2 真源零单项目泄漏、零思考语言限制、manifest 路径完整")
+    if ssot_leaks == 0 and l1_bytes:
+        add("PASS", "config_hub", "L1/L2 与通用脚本零已知单项目泄漏、零思考语言限制，已声明的规则与技能文件存在")
+
+    broken_settings: set[str] = set()
+    for target, p in paths.items():
+        try:
+            ApplyPlan(home, target)
+        except (ConfigError, OSError) as exc:
+            broken_settings.add(target)
+            add("FAIL", target, f"配置预检失败 {exc}")
+        if p["global_rules"].is_symlink() and not p["global_rules"].exists():
+            add("FAIL", target, "全局规则软链失效")
+        for ui_key in ("statusline", "title"):
+            ui_path = p.get(ui_key)
+            if ui_path is not None and ui_path.is_symlink() and not ui_path.exists():
+                add("FAIL", target, f"{ui_key} 软链失效: {ui_path} -> {os.readlink(ui_path)}", f"重新执行 ./bin/ai_config apply {target}")
+        dirs = [p["skills_dir"]]
+        if "shared_skills_dir" in p:
+            dirs.append(p["shared_skills_dir"])
+        names = {
+            item["name"]
+            for directory in dirs
+            for item in list_skills_in(directory)
+            if item.get("origin") != "BROKEN_LINK"
+        }
+        if len(names) > BUDGETS["global_skills_warn_count"]:
+            add("WARN", target, f"托管目录技能数 {len(names)} 超过本地盘点阈值")
+        missing = [src.name for src in SKILL_SOURCES if src.name not in names]
+        if missing:
+            add("WARN", target, "托管目录缺少技能 " + ", ".join(missing), "核对 diff --rules-only")
 
     # Helper to flag broken symlinks inside skills/rules dirs
     def check_broken_links(scope: str, directory: Path) -> None:
@@ -912,47 +964,74 @@ def run_doctor(home: Path) -> list[dict[str, str]]:
             if entry.is_symlink() and not entry.exists():
                 add("FAIL", scope, f"检测到失效软链: {entry} -> {os.readlink(entry)}", "重新执行 apply 或手动删除失效软链")
 
+    def check_ui_command(scope: str, label: str, cfg_val: Any) -> bool:
+        if not isinstance(cfg_val, dict) or not cfg_val.get("command"):
+            return False
+        raw_cmd = str(cfg_val["command"]).strip()
+        masked = mask_text_secrets(raw_cmd)
+        try:
+            argv0 = shlex.split(raw_cmd)[0] if raw_cmd else ""
+        except ValueError:
+            argv0 = raw_cmd.split()[0] if raw_cmd.split() else ""
+        if argv0 and ("/" in argv0 or argv0.startswith("~")):
+            cmd_path = Path(argv0).expanduser()
+            if not cmd_path.exists() or not os.access(cmd_path, os.X_OK):
+                add("FAIL", scope, f"{label} 脚本缺失或不可执行: {masked}", f"运行 ./bin/ai_config apply {scope}")
+                return True
+        return True
+
     # 1. Audit Antigravity live config
     agy_p = paths["antigravity"]
-    agy_cfg = load_json_safe(agy_p["settings"])
+    agy_cfg = load_json_safe(agy_p["settings"]) if "antigravity" not in broken_settings else {}
     check_broken_links("antigravity", agy_p["skills_dir"])
     agy_rule_state = symlink_state(agy_p["global_rules"], GLOBAL_CORE_SOURCE)
     if agy_rule_state == "SYNCED":
         add("PASS", "antigravity", "~/.gemini/GEMINI.md 已软链至 config_hub L1 真源")
     elif agy_rule_state == "MISSING":
         add("WARN", "antigravity", "~/.gemini/GEMINI.md 尚未配置", "运行 ./bin/ai_config apply antigravity")
-    else:
+    elif agy_rule_state != "BROKEN_LINK":
         add("WARN", "antigravity", f"~/.gemini/GEMINI.md 状态为 {agy_rule_state}", "运行 ./bin/ai_config diff antigravity 核对")
 
-    if agy_cfg.get("agentMode") != "accept-edits":
-        add("WARN", "antigravity", f"agentMode={agy_cfg.get('agentMode', 'default')}（改文件可能频繁弹窗）", "应用 overlay 设为 accept-edits")
-    else:
-        add("PASS", "antigravity", "agentMode=accept-edits（编辑免反复确认，命令仍走审批）")
+    if "antigravity" not in broken_settings:
+        if agy_cfg.get("agentMode") != "accept-edits":
+            add("WARN", "antigravity", f"agentMode={agy_cfg.get('agentMode', 'default')}（改文件可能频繁弹窗）", "应用 overlay 设为 accept-edits（或 --rules-only 保留本机偏好）")
+        else:
+            add("PASS", "antigravity", "agentMode=accept-edits（编辑免反复确认，命令仍走审批）")
 
-    if "statusLine" not in agy_cfg:
-        add("WARN", "antigravity", "未配置底部 statusLine 状态栏", "应用 overlay 启用 SSHFS 零阻塞底栏")
-    else:
-        add("PASS", "antigravity", "已配置底部 statusLine")
+        sl_cfg = agy_cfg.get("statusLine")
+        if not isinstance(sl_cfg, dict) or not sl_cfg.get("command"):
+            add("WARN", "antigravity", "未配置底部 statusLine 状态栏", "应用 overlay 启用 SSHFS 零阻塞底栏")
+        else:
+            prev_fails = sum(1 for f in findings if f["severity"] == "FAIL")
+            check_ui_command("antigravity", "statusLine", sl_cfg)
+            if sum(1 for f in findings if f["severity"] == "FAIL") == prev_fails:
+                add("PASS", "antigravity", "已配置底部 statusLine")
 
-    for tw in agy_cfg.get("trustedWorkspaces", []):
-        if tw == str(home):
-            add("WARN", "antigravity", f"trustedWorkspaces 包含整个家目录 ({tw})，授权面偏宽", "按需收缩为具体工作根目录")
-        elif not Path(tw).exists():
-            add("WARN", "antigravity", f"trustedWorkspaces 存在过期无效路径: {tw}", "手动从 settings.json 清理")
+        check_ui_command("antigravity", "title", agy_cfg.get("title"))
+
+        tw_list = agy_cfg.get("trustedWorkspaces", [])
+        if isinstance(tw_list, list):
+            for tw in tw_list:
+                if tw == str(home):
+                    add("WARN", "antigravity", f"trustedWorkspaces 包含整个家目录 ({tw})，授权面偏宽", "按需收缩为具体工作根目录")
+                elif not Path(tw).exists():
+                    add("WARN", "antigravity", f"trustedWorkspaces 存在过期无效路径: {tw}", "手动从 settings.json 清理")
 
     # 2. Audit Claude Code live config
     cl_p = paths["claude"]
-    cl_cfg = load_json_safe(cl_p["settings"])
+    cl_cfg = load_json_safe(cl_p["settings"]) if "claude" not in broken_settings else {}
     check_broken_links("claude", cl_p["skills_dir"])
     check_broken_links("claude", cl_p["rules_dir"])
     cl_lines, cl_bytes = file_metrics(cl_p["global_rules"])
     cl_text = read_text_safe(cl_p["global_rules"])
     if cl_lines > BUDGETS.get("global_rules_fail_lines", 120) or cl_bytes > BUDGETS.get("global_rules_fail_bytes", 5500):
-        add("FAIL", "claude", f"~/.claude/CLAUDE.md 体积超标 ({cl_lines} 行 / {cl_bytes} B)，每轮消耗过高上下文", "对比 diff claude 后切换至精简 L1 真源")
+        add("FAIL", "claude", f"~/.claude/CLAUDE.md 体积超标 ({cl_lines} 行 / {cl_bytes} B)，超过本项目静态预算", "对比 diff claude 后切换至精简 L1 真源")
     elif cl_lines > BUDGETS.get("global_rules_warn_lines", 60) or cl_bytes > BUDGETS.get("global_rules_warn_bytes", 2800):
         add("WARN", "claude", f"~/.claude/CLAUDE.md 偏长 ({cl_lines} 行 / {cl_bytes} B)", "考虑迁移至 config_hub L1")
     elif cl_p["global_rules"].exists():
         add("PASS", "claude", f"~/.claude/CLAUDE.md 体积健康 ({cl_lines} 行 / {cl_bytes} B)")
+    elif not cl_p["global_rules"].is_symlink():
+        add("WARN", "claude", "~/.claude/CLAUDE.md 尚未配置", "运行 ./bin/ai_config apply claude --rules-only")
 
     for pat, desc in LEAK_PATTERNS:
         if re.search(pat, cl_text, re.I):
@@ -966,22 +1045,27 @@ def run_doctor(home: Path) -> list[dict[str, str]]:
         if re.search(pat, cl_text, re.I):
             add("FAIL", "claude", f"~/.claude/CLAUDE.md 存在 {desc}", "改为仅限面向用户输出使用中文")
 
-    if cl_cfg.get("permissions", {}).get("defaultMode") == "auto":
-        add("FAIL", "claude", "permissions.defaultMode=auto（脱离 ai_remote claude 直接运行时会自动放行命令）", "改为 acceptEdits 并移除 skipDangerousModePermissionPrompt")
-    if cl_cfg.get("skipDangerousModePermissionPrompt") is True:
-        add("WARN", "claude", "skipDangerousModePermissionPrompt=true 跳过了危险模式二次确认", "从 settings.json 移除")
+    if "claude" not in broken_settings:
+        if isinstance(cl_cfg.get("permissions"), dict) and cl_cfg["permissions"].get("defaultMode") == "auto":
+            add("FAIL", "claude", "permissions.defaultMode=auto（脱离 ai_remote claude 直接运行时会自动放行命令）", "应用 overlay 改为 acceptEdits（或仅远程使用时注意隔离）")
+        if cl_cfg.get("skipDangerousModePermissionPrompt") is True:
+            add("WARN", "claude", "skipDangerousModePermissionPrompt=true 跳过了危险模式二次确认", "从 settings.json 移除")
 
-    ms = cl_cfg.get("modelSettings", {})
-    if isinstance(ms, dict):
-        for mname, mcfg in ms.items():
-            if isinstance(mcfg, dict) and mcfg.get("effortLevel") in ("low", "medium"):
-                add("FAIL", "claude", f"modelSettings.{mname}.effortLevel={mcfg['effortLevel']} 人为压低旗舰模型推理深度", "删除该锁定键恢复原生推理")
+        check_ui_command("claude", "statusLine", cl_cfg.get("statusLine"))
 
-    env_cfg = cl_cfg.get("env", {})
-    if isinstance(env_cfg, dict):
-        disabled_flags = [k for k in ("DISABLE_UPDATES", "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") if k in env_cfg]
-        if disabled_flags:
-            add("WARN", "claude", f"settings.json env 禁用了官方更新/原生能力: {', '.join(disabled_flags)}", "核对来源，无刚需则移除")
+        ms = cl_cfg.get("modelSettings", {})
+        if isinstance(ms, dict):
+            for mname, mcfg in ms.items():
+                if isinstance(mcfg, dict) and mcfg.get("effortLevel") in ("low", "medium"):
+                    add("FAIL", "claude", f"modelSettings.{mname}.effortLevel={mcfg['effortLevel']} 人为压低旗舰模型推理深度", "删除该锁定键恢复原生推理（或在确认需求后用 --rules-only 保留）")
+                elif isinstance(mcfg, dict) and "effortLevel" in mcfg:
+                    add("INFO", "claude", f"模型偏好 {mname} effortLevel={mcfg['effortLevel']}")
+
+        env_cfg = cl_cfg.get("env", {})
+        if isinstance(env_cfg, dict):
+            disabled_flags = [k for k in ("DISABLE_UPDATES", "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") if k in env_cfg]
+            if disabled_flags:
+                add("WARN", "claude", f"settings.json env 禁用了官方更新/原生能力: {', '.join(disabled_flags)}", "核对来源，无刚需则移除")
 
     if cl_p["rules_dir"].exists():
         unmanaged = [f.name for f in sorted(cl_p["rules_dir"].glob("*.md")) if not f.is_symlink()]
@@ -992,7 +1076,7 @@ def run_doctor(home: Path) -> list[dict[str, str]]:
 
     # 3. Audit Codex CLI live config
     cx_p = paths["codex"]
-    cx_cfg = load_toml_safe(cx_p["settings"])
+    cx_cfg = load_toml_safe(cx_p["settings"]) if "codex" not in broken_settings else {}
     check_broken_links("codex", cx_p["skills_dir"])
     cx_text = read_text_safe(cx_p["global_rules"])
     cx_lines, cx_bytes = file_metrics(cx_p["global_rules"])
@@ -1003,33 +1087,36 @@ def run_doctor(home: Path) -> list[dict[str, str]]:
             add("FAIL", "codex", f"~/.codex/AGENTS.md 存在 {desc}", "替换为 config_hub L1 规则（仅约束输出语言，不限制思考语言）")
     if not cot_hit and cx_p["global_rules"].exists():
         add("PASS", "codex", f"~/.codex/AGENTS.md 无思考语言限制 ({cx_lines} 行 / {cx_bytes} B)")
+    elif not cx_p["global_rules"].exists() and not cx_p["global_rules"].is_symlink():
+        add("WARN", "codex", "~/.codex/AGENTS.md 尚未配置", "运行 ./bin/ai_config apply codex --rules-only")
 
-    if cx_cfg.get("model") and cx_cfg.get("model_reasoning_effort") in ("low", "medium"):
-        add("FAIL", "codex", f"config.toml 锁定旧模型/中等推理: model={cx_cfg.get('model')}, effort={cx_cfg.get('model_reasoning_effort')}", "解除 model 与 effort 锁定以恢复官方默认/最新模型")
+    if "codex" not in broken_settings:
+        if cx_cfg.get("model") and cx_cfg.get("model_reasoning_effort") in ("low", "medium"):
+            add("FAIL", "codex", f"config.toml 锁定旧模型/中等推理: model={cx_cfg.get('model')}, effort={cx_cfg.get('model_reasoning_effort')}", "解除 model 与 effort 锁定以恢复官方默认/最新模型")
 
-    skills_cfg = cx_cfg.get("skills", {}).get("config", [])
-    if isinstance(skills_cfg, list):
-        dead_paths = [s.get("path", "") for s in skills_cfg if isinstance(s, dict) and s.get("path") and not _resolve_skill_path(str(s["path"]), home).exists()]
-        if dead_paths:
-            add("FAIL", "codex", f"config.toml 残留 {len(dead_paths)} 条失效的 [[skills.config]] 死路径（如 {dead_paths[0]}）", "清理死路径（ai_config apply codex 自动清理）")
-        else:
-            add("PASS", "codex", "config.toml 中无失效 skills 路径")
+        skills_cfg = cx_cfg.get("skills", {}).get("config", []) if isinstance(cx_cfg.get("skills"), dict) else []
+        if isinstance(skills_cfg, list):
+            dead_paths = [s.get("path", "") for s in skills_cfg if isinstance(s, dict) and s.get("path") and not _resolve_skill_path(str(s["path"]), home).exists()]
+            if dead_paths:
+                add("FAIL", "codex", f"config.toml 残留 {len(dead_paths)} 条失效的 [[skills.config]] 死路径（如 {dead_paths[0]}）", "清理死路径（ai_config apply codex 自动清理）")
+            else:
+                add("PASS", "codex", "config.toml 中无失效 skills 路径")
 
-    plugins_cfg = cx_cfg.get("plugins", {})
-    if isinstance(plugins_cfg, dict):
-        enabled_plugins = [k for k, v in plugins_cfg.items() if isinstance(v, dict) and v.get("enabled") is True]
-        if len(enabled_plugins) > BUDGETS.get("enabled_plugins_warn_count", 5):
-            add("WARN", "codex", f"常开 {len(enabled_plugins)} 个插件（阈值 <= {BUDGETS.get('enabled_plugins_warn_count', 5)}），增加每轮上下文 schema 噪声", "关闭不常用的办公插件（spreadsheets/presentations/documents 等）")
-        else:
-            add("PASS", "codex", f"常开插件数量健康 ({len(enabled_plugins)} 个)")
+        plugins_cfg = cx_cfg.get("plugins", {})
+        if isinstance(plugins_cfg, dict):
+            enabled_plugins = [k for k, v in plugins_cfg.items() if isinstance(v, dict) and v.get("enabled") is True]
+            if len(enabled_plugins) > BUDGETS.get("enabled_plugins_warn_count", 5):
+                add("WARN", "codex", f"常开 {len(enabled_plugins)} 个插件（阈值 <= {BUDGETS.get('enabled_plugins_warn_count', 5)}），超过本地盘点阈值", "结合实际工具调用与上下文用量判断")
+            else:
+                add("PASS", "codex", f"常开插件数量健康 ({len(enabled_plugins)} 个)")
 
-    projects_cfg = cx_cfg.get("projects", {})
-    if isinstance(projects_cfg, dict):
-        dead_proj = [p for p in projects_cfg if not Path(p).exists()]
-        if str(home) in projects_cfg:
-            add("WARN", "codex", f"[projects] 信任了整个家目录 ({home})", "建议缩小信任范围")
-        if dead_proj:
-            add("WARN", "codex", f"[projects] 存在 {len(dead_proj)} 个已删除的过期目录信任记录", "按需清理 config.toml")
+        projects_cfg = cx_cfg.get("projects", {})
+        if isinstance(projects_cfg, dict):
+            dead_proj = [p for p in projects_cfg if not Path(p).exists()]
+            if isinstance(projects_cfg.get(str(home)), dict) and projects_cfg[str(home)].get("trust_level") == "trusted":
+                add("WARN", "codex", f"[projects] 信任了整个家目录 ({home})", "建议缩小信任范围")
+            if dead_proj:
+                add("WARN", "codex", f"[projects] 存在 {len(dead_proj)} 个已删除的过期目录信任记录", "按需清理 config.toml")
 
     return findings
 
@@ -1050,16 +1137,21 @@ def build_status_rows(home: Path) -> list[dict[str, str]]:
     ap = paths["antigravity"]
     acfg = load_json_safe(ap["settings"])
     al, ab = file_metrics(ap["global_rules"])
-    askills = list_skills_in(ap["skills_dir"]) + list_skills_in(ap["shared_skills_dir"])
+    askills = [s for s in (list_skills_in(ap["skills_dir"]) + list_skills_in(ap["shared_skills_dir"])) if s.get("origin") != "BROKEN_LINK"]
     ahooks = load_json_safe(ap["hooks_file"]) if ap["hooks_file"].exists() else {}
+    ext_parts = []
+    ext_parts.append("statusLine" if isinstance(acfg.get("statusLine"), dict) else "no-bar")
+    if isinstance(acfg.get("title"), dict):
+        ext_parts.append("title")
+    ext_parts.append(f"{len(ahooks.get('hooks', ahooks)) if isinstance(ahooks, dict) else 0} hooks")
     rows.append({
         "tool": "antigravity",
         "version": get_cli_version("agy"),
-        "model": str(acfg.get("model", "(default)")),
-        "mode": str(acfg.get("agentMode", "(default)")),
+        "model": str(acfg.get("model") or "(default)"),
+        "mode": str(acfg.get("agentMode") or "(default)"),
         "rules": f"{al}L/{ab}B [{symlink_state(ap['global_rules'], GLOBAL_CORE_SOURCE)}]",
         "skills": str(len({s['name'] for s in askills})),
-        "ext": f"{'statusLine' if 'statusLine' in acfg else 'no-bar'}, {len(ahooks.get('hooks', ahooks))} hooks",
+        "ext": ", ".join(ext_parts),
         "health": doc_summary("antigravity"),
     })
 
@@ -1067,18 +1159,29 @@ def build_status_rows(home: Path) -> list[dict[str, str]]:
     cp = paths["claude"]
     ccfg = load_json_safe(cp["settings"])
     cl, cb = file_metrics(cp["global_rules"])
-    cskills = list_skills_in(cp["skills_dir"])
+    cskills = [s for s in list_skills_in(cp["skills_dir"]) if s.get("origin") != "BROKEN_LINK"]
     crules = len(list(cp["rules_dir"].glob("*.md"))) if cp["rules_dir"].exists() else 0
-    effort = next(iter(ccfg.get("modelSettings", {}).values()), {}).get("effortLevel", "default") if isinstance(ccfg.get("modelSettings"), dict) and ccfg.get("modelSettings") else "default"
+    effort = ccfg.get("effortLevel") or "default"
+    model = ccfg.get("model") or "default"
+    overrides = ccfg.get("modelSettings")
+    model_disp = f"{model} (effort:{effort})"
+    if isinstance(overrides, dict):
+        if isinstance(overrides.get(model), dict) and overrides[model].get("effortLevel"):
+            model_disp = f"{model} (effort:{overrides[model]['effortLevel']})"
+        else:
+            ov_effs = [f"{m}:{v['effortLevel']}" for m, v in overrides.items() if isinstance(v, dict) and v.get("effortLevel")]
+            if ov_effs:
+                model_disp = f"{model} ({', '.join(ov_effs)})"
     chooks = len(ccfg.get("hooks", {})) if isinstance(ccfg.get("hooks"), dict) else 0
+    cperms = ccfg.get("permissions") if isinstance(ccfg.get("permissions"), dict) else {}
     rows.append({
         "tool": "claude",
         "version": get_cli_version("claude"),
-        "model": f"default (effort:{effort})",
-        "mode": str(ccfg.get("permissions", {}).get("defaultMode", "(default)")),
+        "model": model_disp,
+        "mode": str(cperms.get("defaultMode") or "(default)"),
         "rules": f"{cl}L/{cb}B + {crules} rules [{symlink_state(cp['global_rules'], GLOBAL_CORE_SOURCE)}]",
         "skills": str(len(cskills)),
-        "ext": f"{'statusLine' if 'statusLine' in ccfg else 'no-bar'}, {chooks} hooks",
+        "ext": f"{'statusLine' if isinstance(ccfg.get('statusLine'), dict) else 'no-bar'}, {chooks} hooks",
         "health": doc_summary("claude"),
     })
 
@@ -1086,7 +1189,7 @@ def build_status_rows(home: Path) -> list[dict[str, str]]:
     xp = paths["codex"]
     xcfg = load_toml_safe(xp["settings"])
     xl, xb = file_metrics(xp["global_rules"])
-    xskills = list_skills_in(xp["skills_dir"])
+    xskills = [s for s in list_skills_in(xp["skills_dir"]) if s.get("origin") != "BROKEN_LINK"]
     xplugins = sum(1 for v in xcfg.get("plugins", {}).values() if isinstance(v, dict) and v.get("enabled") is True) if isinstance(xcfg.get("plugins"), dict) else 0
     xmcp = len(xcfg.get("mcp_servers", {})) if isinstance(xcfg.get("mcp_servers"), dict) else 0
     rows.append({
@@ -1136,11 +1239,16 @@ def format_overview_md(home: Path, targets: list[str]) -> str:
 
         if t == "antigravity":
             cfg = load_json_safe(p["settings"])
-            out.append(f"- **模型与交互模式**：`model={cfg.get('model', '(default)')}`，`agentMode={cfg.get('agentMode', '(default)')}`")
-            perms = cfg.get("permissions", {})
-            out.append(f"- **权限规则**：allow={len(perms.get('allow', []))} 条，deny={len(perms.get('deny', []))} 条")
-            out.append(f"- **状态底栏**：`{mask_text_secrets(str(cfg.get('statusLine', {}).get('command', '(未配置)')))}`")
-            tw = cfg.get("trustedWorkspaces", [])
+            out.append(f"- **模型与交互模式**：`model={cfg.get('model') or '(default)'}`，`agentMode={cfg.get('agentMode') or '(default)'}`")
+            perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+            allow_l = perms.get("allow") if isinstance(perms.get("allow"), list) else []
+            deny_l = perms.get("deny") if isinstance(perms.get("deny"), list) else []
+            out.append(f"- **权限规则**：allow={len(allow_l)} 条，deny={len(deny_l)} 条")
+            sl_d = cfg.get("statusLine") if isinstance(cfg.get("statusLine"), dict) else {}
+            tl_d = cfg.get("title") if isinstance(cfg.get("title"), dict) else {}
+            out.append(f"- **状态底栏**：`{mask_text_secrets(str(sl_d.get('command') or '(未配置)'))}`")
+            out.append(f"- **窗口标题**：`{mask_text_secrets(str(tl_d.get('command') or '(未配置)'))}`")
+            tw = cfg.get("trustedWorkspaces") if isinstance(cfg.get("trustedWorkspaces"), list) else []
             out.append(f"- **信任工作区**：{len(tw)} 个（{', '.join(f'`{x}`' for x in tw) if tw else '无'}）")
             s_own = list_skills_in(p["skills_dir"])
             s_shared = list_skills_in(p["shared_skills_dir"])
@@ -1148,18 +1256,28 @@ def format_overview_md(home: Path, targets: list[str]) -> str:
             out.append(f"- **Skills**：{', '.join(all_s) if all_s else '(无)'}")
             hcfg = load_json_safe(p["hooks_file"]) if p["hooks_file"].exists() else {}
             out.append(f"- **Hooks**（`{p['hooks_file']}`）：{', '.join(hcfg.keys()) if hcfg else '(无)'}")
-            mcps = list(cfg.get("mcpServers", {}).keys()) if isinstance(cfg.get("mcpServers"), dict) else []
-            out.append(f"- **MCP Servers**：{', '.join(f'`{m}`' for m in mcps) if mcps else '(无)'}")
+            mcp_keys: list[str] = []
+            if isinstance(cfg.get("mcpServers"), dict):
+                mcp_keys.extend(cfg["mcpServers"].keys())
+            mcp_cfg_file = home / ".gemini" / "config" / "mcp_config.json"
+            if mcp_cfg_file.exists():
+                mdata = load_json_safe(mcp_cfg_file)
+                if isinstance(mdata.get("mcpServers"), dict):
+                    for k in mdata["mcpServers"]:
+                        if k not in mcp_keys:
+                            mcp_keys.append(k)
+            out.append(f"- **MCP Servers**：{', '.join(f'`{m}`' for m in mcp_keys) if mcp_keys else '(无)'}")
 
         elif t == "claude":
             cfg = load_json_safe(p["settings"])
-            ms = cfg.get("modelSettings", {})
+            ms = cfg.get("modelSettings") if isinstance(cfg.get("modelSettings"), dict) else {}
             out.append(f"- **模型与推理覆盖**：`{json.dumps(mask_secrets(ms), ensure_ascii=False) if ms else '(官方默认)'}`")
-            perms = cfg.get("permissions", {})
-            out.append(f"- **权限模式**：`defaultMode={perms.get('defaultMode', '(default)')}`，`skipDangerousModePermissionPrompt={cfg.get('skipDangerousModePermissionPrompt', False)}`")
+            perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+            out.append(f"- **权限模式**：`defaultMode={perms.get('defaultMode') or '(default)'}`，`skipDangerousModePermissionPrompt={cfg.get('skipDangerousModePermissionPrompt', False)}`")
             env_keys = sorted(cfg.get("env", {}).keys()) if isinstance(cfg.get("env"), dict) else []
             out.append(f"- **自定义 Env 开关**：{', '.join(f'`{k}`' for k in env_keys) if env_keys else '(无)'}")
-            out.append(f"- **状态底栏**：`{mask_text_secrets(str(cfg.get('statusLine', {}).get('command', '(未配置)')))}`")
+            sl_d = cfg.get("statusLine") if isinstance(cfg.get("statusLine"), dict) else {}
+            out.append(f"- **状态底栏**：`{mask_text_secrets(str(sl_d.get('command') or '(未配置)'))}`")
             # L2 conditional rules
             if p["rules_dir"].exists():
                 r_items = []
@@ -1220,7 +1338,7 @@ def format_doctor_md(home: Path) -> tuple[str, int]:
     warns = sum(1 for f in findings if f["severity"] == "WARN")
     passes = sum(1 for f in findings if f["severity"] == "PASS")
     lines = [f"Summary: **FAIL={fails}**, **WARN={warns}**, **PASS={passes}**\n"]
-    for sev in ("FAIL", "WARN", "PASS"):
+    for sev in ("FAIL", "WARN", "INFO", "PASS"):
         group = [f for f in findings if f["severity"] == sev]
         if not group:
             continue
@@ -1278,14 +1396,14 @@ def format_inspect_md(home: Path, targets: list[str]) -> str:
     return "\n".join(sections).rstrip()
 
 
-def format_diff_md(home: Path, targets: list[str], errors: list[str] | None = None) -> str:
+def format_diff_md(home: Path, targets: list[str], errors: list[str] | None = None, *, rules_only: bool = False) -> str:
     """Read-only preview of exactly what `apply` would do (same ApplyPlan code path). Problems that would make
     apply refuse are rendered as ERROR lines and appended to `errors`."""
     out: list[str] = []
     for t in targets:
         out.append(f"## Diff: {t}")
         try:
-            plan = ApplyPlan(home, t)
+            plan = ApplyPlan(home, t, rules_only=rules_only)
         except ConfigError as exc:
             out.append(f"**ERROR**: {exc}")
             out.append("")
@@ -1339,7 +1457,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 def cmd_diff(args: argparse.Namespace) -> int:
     home = get_home(args.home)
     errors: list[str] = []
-    print(format_diff_md(home, resolve_targets(args.target), errors))
+    print(format_diff_md(home, resolve_targets(args.target), errors, rules_only=args.rules_only))
     return 1 if errors else 0
 
 
@@ -1353,7 +1471,7 @@ class ApplyPlan:
     """Everything `apply` will do for one target, computed up front with zero writes.
     Any parse / validation problem surfaces here (ConfigError) before a single file is touched."""
 
-    def __init__(self, home: Path, target: str) -> None:
+    def __init__(self, home: Path, target: str, *, rules_only: bool = False) -> None:
         p = target_paths(home)[target]
         self.target = target
         self.links = [(dst, src, symlink_state(dst, src)) for dst, src in target_link_ops(target, p)]
@@ -1366,6 +1484,19 @@ class ApplyPlan:
         self.settings: Path = p["settings"]
         self.overlay: Path = p["overlay"]
         self.notes: list[str] = []
+        if rules_only:
+            skip_ui = {p.get("statusline"), p.get("title")}
+            self.links = [op for op in self.links if op[0] not in skip_ui]
+        for dst, src, _ in self.links:
+            source = src / "SKILL.md" if dst.parent == p["skills_dir"] else src
+            if not source.is_file() or not source.stat().st_size:
+                raise ConfigError(f"源文件缺失或为空 {source}")
+        if rules_only:
+            self.new_text = None
+            self.before_view = self.after_view = ""
+            return
+        if not self.overlay.is_file():
+            raise ConfigError(f"补丁不存在 {self.overlay}")
         sfile = self.settings
         if sfile.is_symlink():
             raise ConfigError(
@@ -1382,7 +1513,7 @@ class ApplyPlan:
         else:
             raw = read_toml_text_strict(sfile)
             after_raw = apply_codex_toml_overlay_text(raw, self.overlay, home, self.notes)
-            self.new_text = after_raw if (raw != after_raw or not sfile.exists()) else None
+            self.new_text = after_raw if raw != after_raw else None
             self.before_view = mask_text_secrets(raw)
             self.after_view = mask_text_secrets(after_raw)
 
@@ -1421,6 +1552,10 @@ def target_link_ops(t: str, p: dict[str, Path]) -> list[tuple[Path, Path]]:
         link_ops.append((p["skills_dir"] / sf.name, sf))
     if "statusline" in p:
         link_ops.append((p["statusline"], STATUSLINE_SOURCE))
+    if "title" in p:
+        if TITLE_SOURCE is None:
+            raise ConfigError(f"target '{t}' 声明了 title，但 manifest.toml 缺少 [global].title_source")
+        link_ops.append((p["title"], TITLE_SOURCE))
     return link_ops
 
 
@@ -1433,7 +1568,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     plans: list[ApplyPlan] = []
     for t in resolve_targets(args.target):
         try:
-            plans.append(ApplyPlan(home, t))
+            plans.append(ApplyPlan(home, t, rules_only=args.rules_only))
         except ConfigError as exc:
             raise SystemExit(f"ERROR [{t}]: {exc}") from None
 
@@ -1620,6 +1755,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("target", help="antigravity (agy) | claude | codex (or 'all' with --yes-all)")
     p_app.add_argument("--dry-run", action="store_true", help="Preview operations without writing any files.")
     p_app.add_argument("--yes-all", action="store_true", help="Required confirmation when target is 'all'.")
+
+    for command in (p_dif, p_app):
+        command.add_argument("--rules-only", action="store_true", help="仅同步全局说明、领域规则及技能，保留设置与状态栏。")
 
     p_bk = sub.add_parser("backups", help="List available transactional rollback backups.")
     p_bk.add_argument("target", nargs="?", default="all", help="antigravity (agy) | claude | codex | all")

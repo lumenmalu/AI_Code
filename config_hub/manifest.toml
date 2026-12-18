@@ -16,6 +16,7 @@ enabled_plugins_warn_count = 5
 [global]
 core_principles = "global/core_principles.md"
 statusline_source = "scripts/statusline.sh"
+title_source = "scripts/title.sh"
 
 [domains.robotics_rt]
 enabled = true
@@ -27,6 +28,7 @@ rules = [
 skills = [
   "domains/robotics_rt/skills/rt_control_review",
   "domains/robotics_rt/skills/trace_diagnostics",
+  "domains/robotics_rt/skills/algorithm-eval",
   "domains/robotics_rt/skills/hardware_runbook",
   "domains/robotics_rt/skills/oss_library_eval",
 ]
@@ -53,6 +55,7 @@ hooks_file = "~/.gemini/config/hooks.json"
 settings_file = "~/.gemini/antigravity-cli/settings.json"
 settings_overlay = "adapters/antigravity/settings.overlay.json"
 statusline = "~/.gemini/antigravity-cli/statusline.sh"
+title = "~/.gemini/antigravity-cli/title.sh"
 
 [targets.claude]
 global_rules = "~/.claude/CLAUDE.md"

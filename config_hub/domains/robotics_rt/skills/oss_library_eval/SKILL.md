@@ -1,19 +1,18 @@
 ---
 name: oss-library-eval
-description: Evaluate candidate open-source libraries, solvers, robotics frameworks, or perception models before adopting them. Use when comparing third-party dependencies, choosing solvers/models, or deciding build-vs-buy.
+description: 选择开源库、求解器、机器人框架或感知模型，评估复用与自研成本。
 ---
 
-# Open-Source Library & Model Evaluation Matrix
+# 开源库、求解器与模型选型评估
 
-Before introducing any new external dependency or ML model into a robotics codebase, produce a concise decision table covering all 6 required dimensions so the user can make an informed approval.
+在引入新外部依赖或感知模型前，先核查目标机已装版本、系统架构、ROS、C++ ABI、CUDA/TensorRT 等加速环境（无法核查项明确标注），未获用户确认前不自行安装或变更工具链。
 
-## Mandatory 6-Dimension Comparison Table
-| Candidate | Functionality & Fit | Real-Time / Latency & Resource Profile | Target Platform Availability & Version | License & Commercial Risk | Maintenance & Community Health | Integration & Migration Cost |
+## 6 维对比矩阵（按实际差异精简篇幅）
+| 候选方案 | 功能适配 | 实时性 / 尾延迟与资源 | 目标平台可用性与版本 | 许可证与商用/分发风险 | 维护度与生态 | 集成与迁移成本 |
 |---|---|---|---|---|---|---|
 
-### Evaluation Rules
-1. **Prefer proven classics** over homegrown reimplementations when license and RT profile fit (e.g., Eigen, Pinocchio, ProxSuite, yaml-cpp, GoogleTest, realtime_tools, TensorRT).
-2. **Check target environment first**: Report what is already installed on the target host (apt/ROS/CUDA/TensorRT/C++ ABI) before proposing new installs or source builds.
-3. **Real-time honesty**: Explicitly state dynamic allocations, thread spawning, GPU/CPU transfer overhead, and worst-case latency behavior—never assume benchmark means equal RT safety.
-4. **License clarity**: Highlight copyleft obligations (`GPL`/`AGPL`) vs permissive licenses (`Apache-2.0`/`MIT`/`BSD`) explicitly.
-5. **Clear recommendation**: End with 1 recommended choice, 1 fallback, and the minimal PoC benchmark needed to validate the choice.
+## 评估准则
+1. **优先复用成熟组件**：满足实时性与许可约束时优先采用经验证的开源方案（如 Eigen、Pinocchio、ProxSuite、yaml-cpp、GoogleTest、realtime_tools、TensorRT），避免重复造轮子。
+2. **实时性诚实评估**：核查运行时堆分配、线程创建、CPU/GPU 拷贝、尾延迟与内存峰值；平均吞吐不能证明实时性。
+3. **许可清晰核实**：分别核对代码、模型权重与传递依赖的许可证，明确标出 copyleft（`GPL`/`AGPL`）与宽松许可（`Apache-2.0`/`MIT`/`BSD`）及来源版本。
+4. **明确决策交付**：给出 1 个首选推荐、1 个备选方案、最小 PoC 基准验证实验与引入审批范围。

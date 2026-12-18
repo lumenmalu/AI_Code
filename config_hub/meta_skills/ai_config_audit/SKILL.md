@@ -1,24 +1,25 @@
 ---
 name: ai-config-audit
-description: Audit, compare, and prune configurations across Claude Code, Codex CLI, and Antigravity CLI to prevent context bloat, dead paths, and capability degradation. Use when reviewing AI setups, after CLI upgrades, or when configs drift.
+description: 核对 Claude、Antigravity、Codex 配置漂移、规则加载、防削弱项和插件升级。仅在检查 AI 配置时使用。
 ---
 
-# Multi-AI Configuration Audit & Hygiene Workflow
+# 多 AI 配置审计与防削弱治理流程
 
-Use `AI_Code/bin/ai_config` to inspect all AI tools safely without silently mutating unmanaged configs.
+在 `AI_Code` 根目录先做只读诊断，**未经用户明确授权绝不修改 `~/.claude/`、`~/.codex/` 或 `~/.gemini/`**。
 
-## Audit Sequence
-1. Run read-only diagnostics:
-   - `./bin/ai_config status`
-   - `./bin/ai_config doctor`
-   - `./bin/ai_config diff all`
-2. Check for the **5 Capability-Sabotage Anti-Patterns**:
-   - **CoT language restriction**: Any rule forcing internal thinking/reasoning into a single language.
-   - **Hardcoded model / effort cap**: Pinning outdated models or capping flagship reasoning effort (e.g., `effortLevel: "medium"`).
-   - **Global context bloat**: Global rules exceeding ~60 lines / ~2.8 KB, or containing rigid universal reply templates.
-   - **Scope leakage**: Specific repo names, hardware specs, fault codes, or machine RAM limits inside global configs.
-   - **Dead / noisy extensions**: Missing skill/plugin paths, >5 globally enabled plugins/MCPs, or duplicated safety hooks.
-3. Output a **Prune-First Action Plan**:
-   - Group into: **Delete/Fix Now**, **Demote from Global to Skill/Repo**, and **Keep As-Is**.
-   - Never modify `~/.claude/`, `~/.codex/`, or `~/.gemini/` unless the user explicitly authorizes `ai_config apply <target>`.
-4. After approved edits in `config_hub/`, re-run `./bin/ai_config doctor` (expect 0 FAIL) and `./bin/ai_config export` for record keeping.
+## 1. 只读基线检查
+- `./bin/ai_config status` — 版本、模型、模式、规则体积与健康汇总。
+- `./bin/ai_config doctor` — 静态预算、防削弱项、软链、技能与死路径体检。
+- `./bin/ai_config diff <target> --rules-only`（仅查规则/技能变化）或 `./bin/ai_config diff <target>`（含 overlay 治理项）；避免无差别输出完整个人配置文件。
+
+## 2. 防削弱 5 项核查（区分磁盘态、项目覆盖与实际会话行为）
+1. **内部思考语言限制**：是否误限内部 CoT 语言（仅应约束面向用户输出语言）。
+2. **隐性模型/effort 降档**：是否钉死旧模型或压低旗舰模型推理档位（核实是否有意保留，无实测不武断归因）。
+3. **L1 全局上下文膨胀**：是否超过预算（≤ 60 行 / 2.8 KB）或混入刚性回复模板、冗余废话。
+4. **作用域泄漏**：单项目名、单机硬件参数或机型常数是否混入 `config_hub/`（含 `scripts/`）。
+5. **失效与重复加载**：死路径、断裂软链、重复技能目录（如 `~/.gemini/config/skills` 与 `~/.agents/skills`）及未用的噪声插件/MCP。
+
+## 3. 先删后加行动表与安全落盘
+- 按三类输出方案：**立即删除/修复**、**从全局降级为按需 Skill/项目规则**、**保持现状**，注明影响范围与回滚方式。
+- 已软链源文件修改会实时影响所有会话，配置快照仅恢复文件/链接而不恢复源码历史。写入个人目录前先用临时 `--home` 验证，再按单目标 `--dry-run` 预演 → 应用 → 复核幂等性并记录快照编号。
+- 不要自动导出或上传个人配置；如需跨 AI 盲审，使用 `./bin/ai_config export` 后人工复核脱敏范围。

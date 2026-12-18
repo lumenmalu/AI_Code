@@ -1,5 +1,6 @@
 # Declarative Codex CLI overlay (applied ONLY when you explicitly run `ai_config apply codex`)
 # Principle: never pin model names or cap reasoning effort; prune dead skill paths; reduce noisy office plugins.
+# For rules/skills sync without touching config.toml, run `ai_config apply codex --rules-only`.
 
 [overlay]
 unset_keys = [

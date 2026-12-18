@@ -117,12 +117,49 @@ enabled = true
             encoding="utf-8",
         )
 
+    def test_rules_only_preview_repeat_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._seed_degraded_home(home)
+            for target, directory in [("claude", ".claude"), ("agy", ".gemini"), ("codex", ".codex")]:
+                root = home / directory
+                before = _tree_state(root)
+                before_agents = _tree_state(home / ".agents") if (home / ".agents").exists() else {}
+                preview = run_cli(home, "diff", target, "--rules-only")
+                self.assertNotIn("statusline.sh", preview.stdout)
+                self.assertNotIn("title.sh", preview.stdout)
+                self.assertIn("algorithm-eval", preview.stdout)
+                self.assertEqual(before, _tree_state(root))
+                settings = next(root.rglob("settings.json" if target != "codex" else "config.toml"))
+                raw = settings.read_bytes()
+                run_cli(home, "apply", target, "--rules-only")
+                self.assertEqual(raw, settings.read_bytes())
+                self.assertFalse(list(root.rglob("statusline.sh")))
+                self.assertFalse(list(root.rglob("title.sh")))
+                self.assertIn("NO_CHANGES", run_cli(home, "apply", target, "--rules-only").stdout)
+                run_cli(home, "rollback", target)
+                # Every pre-existing entry matches exactly, and zero newly created files/symlinks remain
+                after_root = _tree_state(root)
+                for path, state in before.items():
+                    self.assertEqual(after_root.get(path), state)
+                extra_non_dirs = {p: st for p, st in after_root.items() if p not in before and st[0] != "dir"}
+                self.assertEqual(extra_non_dirs, {})
+                after_agents = _tree_state(home / ".agents") if (home / ".agents").exists() else {}
+                extra_agent_items = {p: st for p, st in after_agents.items() if p not in before_agents and st[0] != "dir"}
+                self.assertEqual(extra_agent_items, {})
+
+    def test_project_entry_and_budget(self):
+        self.assertEqual((REPO_ROOT / "CLAUDE.md").read_text().strip(), "@AGENTS.md")
+        self.assertTrue(0 < (REPO_ROOT / "AGENTS.md").stat().st_size <= 1600)
+        with tempfile.TemporaryDirectory() as tmp:
+            run_cli(Path(tmp), "doctor", "--strict")
+
     def test_ssot_has_zero_leaks_and_within_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             res = run_cli(Path(tmp), "doctor")
             self.assertIn("[config_hub]", res.stdout)
-            self.assertIn("零单项目泄漏", res.stdout)
-            self.assertIn("manifest 路径完整", res.stdout)
+            self.assertIn("零已知单项目泄漏", res.stdout)
+            self.assertIn("已声明的规则与技能文件存在", res.stdout)
 
     def test_apply_and_one_click_rollback_exact_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,9 +202,12 @@ enabled = true
             self.assertEqual(agy_cfg["model"], "Gemini 4 Neon (High)")
             self.assertEqual(agy_cfg["agentMode"], "accept-edits")
             self.assertEqual(agy_cfg["statusLine"]["command"], f"{home}/.gemini/antigravity-cli/statusline.sh")
+            self.assertTrue(agy_cfg["statusLine"]["stack_with_default"])
+            self.assertEqual(agy_cfg["title"]["command"], f"{home}/.gemini/antigravity-cli/title.sh")
             self.assertIn(f"read_file({home}/remote)", agy_cfg["permissions"]["allow"])
             self.assertIn(f"read_file({REPO_ROOT})", agy_cfg["permissions"]["allow"])
             self.assertTrue((home / ".gemini" / "GEMINI.md").is_symlink())
+            self.assertTrue((home / ".gemini" / "antigravity-cli" / "title.sh").is_symlink())
             self.assertTrue((home / ".gemini" / "config" / "skills" / "rt_control_review").is_symlink())
 
             # Verify Claude overlay & legacy rule retirement
@@ -221,9 +261,10 @@ enabled = true
                 rb = run_cli(home, "rollback", target)
                 self.assertIn("SAFETY_BACKUP created:", rb.stdout)
 
-            # Antigravity: newly created GEMINI.md & statusline removed; original local skill dir & settings restored!
+            # Antigravity: newly created GEMINI.md, statusline & title removed; original local skill dir & settings restored!
             self.assertFalse((home / ".gemini" / "GEMINI.md").exists())
             self.assertFalse((home / ".gemini" / "antigravity-cli" / "statusline.sh").exists())
+            self.assertFalse((home / ".gemini" / "antigravity-cli" / "title.sh").exists())
             self.assertFalse((home / ".gemini" / "config" / "skills" / "rt_control_review").is_symlink())
             self.assertEqual(
                 (home / ".gemini" / "config" / "skills" / "rt_control_review" / "SKILL.md").read_text(),
@@ -561,8 +602,7 @@ class TestConfigHubHardening(unittest.TestCase):
         self.assertIs(data["plugins"]["spreadsheets@openai-primary-runtime"]["enabled"], False)
         self.assertIs(data["features"]["multi_agent"], True)
         self.assertIn("# toggles live under [features] below", text)
-        paths = [s["path"] for s in data["skills"]["config"]]
-        self.assertEqual(paths, ["~/sk/SKILL.md", "rel/SKILL.md"])
+        self.assertEqual([s["path"] for s in data["skills"]["config"]], ["~/sk/SKILL.md", "rel/SKILL.md"])
         self.assertTrue(sk.exists())
 
     def test_codex_unset_multiline_value_is_refused(self) -> None:
@@ -583,6 +623,54 @@ class TestConfigHubHardening(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(out.parent.stat().st_mode), 0o700)
         self.assertNotIn(str(self.home), out.read_text())
         self.assertIn("~/.claude", out.read_text())
+
+    # ---- 11. status / doctor / overview edge cases & broken-config honesty ----
+    def test_status_reports_claude_modelsettings_effort_override_and_null_safe(self) -> None:
+        self._claude_settings({
+            "model": None,
+            "permissions": None,
+            "statusLine": None,
+            "modelSettings": {"claude-opus-5-5": {"effortLevel": "medium"}},
+        })
+        st = run_cli(self.home, "status").stdout
+        self.assertIn("claude-opus-5-5:medium", st)
+        ov = run_cli(self.home, "overview", "claude").stdout
+        self.assertIn("claude-opus-5-5", ov)
+
+    def test_doctor_flags_broken_ui_symlinks_and_no_false_pass_on_corrupt_toml(self) -> None:
+        agy_dir = self.home / ".gemini" / "antigravity-cli"
+        agy_dir.mkdir(parents=True)
+        (agy_dir / "statusline.sh").symlink_to("/nonexistent/statusline.sh")
+        (agy_dir / "title.sh").symlink_to("/nonexistent/title.sh")
+        (agy_dir / "settings.json").write_text(json.dumps({
+            "statusLine": {"type": "command", "command": str(agy_dir / "statusline.sh")},
+            "title": {"type": "command", "command": str(agy_dir / "title.sh")},
+        }), encoding="utf-8")
+        _write(self.home / ".codex" / "config.toml", "model = [broken\n")
+        doc = run_cli(self.home, "doctor", "--strict", check=False)
+        self.assertEqual(doc.returncode, 1)
+        self.assertIn("statusline 软链失效", doc.stdout)
+        self.assertIn("title 软链失效", doc.stdout)
+        self.assertNotIn("已配置底部 statusLine", doc.stdout)
+        # Corrupted config.toml must NOT emit false PASS lines
+        self.assertNotIn("config.toml 中无失效 skills 路径", doc.stdout)
+        self.assertNotIn("常开插件数量健康", doc.stdout)
+
+    def test_codex_apply_from_absent_config_has_no_leading_blank_lines(self) -> None:
+        run_cli(self.home, "apply", "codex")
+        text = (self.home / ".codex" / "config.toml").read_text(encoding="utf-8")
+        self.assertFalse(text.startswith("\n"))
+        data = tomllib.loads(text)
+        self.assertIs(data["features"]["multi_agent"], True)
+
+    def test_overview_reads_antigravity_mcp_config_and_title(self) -> None:
+        mcp_cfg = self.home / ".gemini" / "config" / "mcp_config.json"
+        mcp_cfg.parent.mkdir(parents=True, exist_ok=True)
+        mcp_cfg.write_text(json.dumps({"mcpServers": {"demo-mcp": {"command": "python3"}}}), encoding="utf-8")
+        run_cli(self.home, "apply", "antigravity")
+        ov = run_cli(self.home, "overview", "antigravity").stdout
+        self.assertIn("demo-mcp", ov)
+        self.assertIn("title.sh", ov)
 
 
 if __name__ == "__main__":

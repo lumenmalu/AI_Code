@@ -1,31 +1,29 @@
 ---
 name: rt-control-review
-description: Review real-time robotics C++ control loops, state estimation, motion planners, safety guards, or hardware drivers. Use when reviewing or designing periodic control code, inter-thread queues, safety state machines, kinematics/dynamics, or sensor fusion.
+description: 审查实时 C++ 控制环、跨线程交接、运动规划、驱动和安全状态机。
 ---
 
-# Real-Time Robotics Control Review Checklist
+# 实时机器人控制代码审查清单
 
-Use this structured checklist whenever reviewing or designing real-time control code. Report findings with exact `file:line`, failure mechanism, and minimal fix. Keep project-specific constants (joint mappings, controller fault codes) sourced from the active repository's `AGENTS.md` / code—never invent them.
+沿「采集 → 估计 → 决策 → 安全门控 → 输出」追踪一个完整控制周期。所有结论引用项目真实代码 `file:line`、映射与阈值（不臆造常数），写明触发条件、失败机理与最小修复。
 
-## 1. Real-Time Determinism (Hot Path)
-- **Zero heap allocation**: No `new`/`malloc`, `std::string` growth, `std::vector` reallocation, `std::function` capturing large state, or `std::make_shared` inside control ticks or driver callbacks.
-- **No unbounded blocking**: No `std::mutex::lock` contending with non-RT threads, no file/disk/network/stdout logging (`std::cout`, `printf`, synchronous ROS logging) in the RT loop.
-- **Timebase**: Periodic timing uses monotonic clock (`steady_clock` / `clock_nanosleep(TIMER_ABSTIME)`), never wall clock (`system_clock`).
-- **Inter-thread handoff**: Audited SPSC queue or triple/seqlock latest-value buffer; explicit overflow/drop policy; lifetime proof for any cross-thread view/span.
+## 1. 实时热路径确定性
+- **零堆分配**：排查控制周期与驱动回调中的 `new`/`malloc`、`std::string` 拼接、容器扩容、大捕获 `std::function`、`std::make_shared`。
+- **零无界阻塞**：无与非 RT 线程争用的阻塞锁、异常抛出、同步日志/`printf`、磁盘或网络 I/O；阻塞型 SDK 与录包分线程，executor 与回调组显式规划。
+- **时基与超期**：周期用单调时钟（`steady_clock` / `clock_nanosleep(TIMER_ABSTIME)`），核对 deadline miss 处理策略与实测分布。
+- **跨线程交接**：使用经审查的 SPSC 队列或最新值双/三缓冲，核对生产者/消费者归属、内存可见性、溢出/丢帧策略与跨线程引用/`span` 寿命；并行测试按可用内存核算资源。
 
-## 2. Freshness, Units & Kinematics
-- **Source timestamps & freshness**: Freshness verified by source sequence number or hardware/sensor timestamp advancing—never receiver arrival time.
-- **SI units & frames**: Explicit units (rad, rad/s, N·m, m, s), parent→child frame conventions, quaternion normalization + hemisphere continuity, damped pseudoinverse / SVD near singularities.
-- **NaN / Inf guard**: Every external sensor reading and command output checked before use.
+## 2. 新鲜度、单位与运动学
+- **源新鲜度**：以源序号或硬件/传感器时间戳推进判新，不用接收到达时间。
+- **SI 单位与坐标**：核对 rad / rad/s / N·m / m / s、父子坐标约定、关节顺序与正方向、四元数归一化与半球连续性、奇异附近阻尼或 SVD 分解策略。
+- **非有限值拦截**：所有外部传感输入与控制输出使用前做 `std::isfinite` 与边界检查。
 
-## 3. Safety, Limits & Mode Transitions
-- **Fail-closed defaults**: Timeout, stale sensor, out-of-range input, or communication loss transitions cleanly to a defined safe state without replaying stale commands.
-- **Rate & envelope limits**: Position, velocity, acceleration, jerk, and torque limits enforced before actuation; stopping distance accounts for control latency and actuator braking lag.
-- **Bumpless transitions**: Mode entry, exit, fault recovery, and re-enable re-anchor setpoints to fresh measured state—never jump toward an old target.
-- **Single stop authority**: Stop decisions belong to one real-time authority; "stopped" requires fresh low-velocity measurement, not frozen feedback.
+## 3. 安全状态机、限幅与无扰切换
+- **失效即安全**：超时、冻结、断联、越限或故障码进入工况定义的安全态（承重与接触工况单独定义）；停止决策单一归属，停稳需新鲜低速实测而非冻结反馈。
+- **包络与制动裕度**：执行前强制位置、速度、加速度、jerk、力矩与变化率限幅；停止距离计入控制延迟与执行器制动滞后。
+- **无扰切换**：模式切入/切出、清错、重连与重新使能时按新鲜实测重新锚定目标，禁止重放旧指令。
 
-## 4. Verification Output
-End the review by stating:
-1. Blocking safety/RT defects (must fix before hardware).
-2. Non-blocking engineering improvements.
-3. Missing unit/fault-injection/replay tests required to prove the fix.
+## 4. 分级审查输出
+1. **阻止上机的严重缺陷（P0）**：实时/安全硬缺陷及最小修复。
+2. **非阻塞工程改进（P1/P2）**：可维护性、接口与性能优化。
+3. **缺失验证清单**：证明修复所需的单元测试、故障注入与离线回放用例。

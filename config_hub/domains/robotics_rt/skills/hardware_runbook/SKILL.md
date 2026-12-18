@@ -1,23 +1,22 @@
 ---
 name: hardware-runbook
-description: Generate safe, copy-pasteable, step-by-step on-robot test procedures and bring-up runbooks. Use whenever the user needs to run commands on real robot hardware, enable actuators, calibrate sensors, or perform staged physical validation.
+description: 编写机器人分阶段上机、标定和现场验证步骤，明确通过与中止条件。
 ---
 
-# Staged Hardware Bring-Up & Runbook Generator
+# 机器人分阶段上机与现场验证手册
 
-Whenever generating instructions that touch physical robot hardware or require the user to execute gated commands, produce a complete, self-contained runbook with zero hand-waving.
+编写方案不授予执行权限。任何真实硬件动作、使能或状态修改均须用户当次明确授权具体命令。只引用目标项目已核实的命令、工作目录、权限、环境和参数；缺失关键条件时标为待确认并停止推进。
 
-## Required Staged Progression
-Always structure hardware validation in progressive gates (skip only stages already verified with recorded evidence):
-- **Stage 0 (Offline)**: Build, unit tests, fault-injection, and recorded-trace replay pass.
-- **Stage 1 (Read-Only / Dry-Run)**: Sensors, comms, frame transforms, and safety monitors verified with actuators disabled or `--dry-run`.
-- **Stage 2 (Low-Energy / Constrained)**: Suspended or clear workspace, damping/low-gain/low-current limits, tiny amplitude test motion.
-- **Stage 3 (Nominal Envelope)**: Gradual ramp toward target speed/force with active logging.
+## 分级递进门禁（仅当有已记录证据时才可跳过前置阶段）
+- **Stage 0（离线验证）**：编译、单元测试、故障注入与录包回放通过。
+- **Stage 1（只读 / Dry-Run 预检）**：执行器失能或 `--dry-run` 下验证传感器、通信、坐标映射与安全监控，确认预检无动作副作用。
+- **Stage 2（低能量受限验证）**：按批准方案核对支架/限位、工作区清场、急停可及与人员距离；采用低增益/阻尼/限流与小幅试探动作。
+- **Stage 3（标称包络验证）**：在全程录包监控下逐步提升至目标速度与力矩包络。
 
-## Mandatory 6 Elements for Every Executable Step
-1. **Working directory & exact privilege**: Exact `cd <dir>`, whether `sudo -E` or specific env vars are required, and complete copy-pasteable command(s).
-2. **Physical pre-checks**: E-stop in operator's hand, workspace clearance, personnel distance, fixture/prop placement, hardware state check.
-3. **Pass criteria**: Exact console output, telemetry ranges, or physical motion that confirms the step succeeded.
-4. **Immediate abort triggers**: Exact conditions (unexpected drift, oscillation, abnormal sound, stale feed, fault code) and exact stop action (Enter / Ctrl+C / hardware E-stop).
-5. **Cleanup & safe park**: Commands to disarm, return to safe posture, stop background daemons, and verify idle state.
-6. **Artifacts to return**: Exact log/CSV/bag paths or terminal excerpts the user should share back for post-run diagnostics.
+## 每个可执行步骤必含 6 要素
+1. **工作目录、权限与完整命令**：精确 `cd <dir>`、所需环境变量/`sudo -E` 与可直接复制执行的命令。
+2. **前置物理与系统检查**：急停在操作员手中、工作区隔离、工装/支架状态与设备初始态确认。
+3. **定量通过判据**：确认成功的精确终端输出、遥测范围或物理响应。
+4. **立即中止条件与动作**：针对漂移、异常振荡、异响、反馈冻结、断联与故障码写明具体中止手段（Enter / Ctrl+C / 硬件急停），**不要假定退出进程就能停机**。
+5. **安全停机与收尾**：已验证的失能、回安全姿、停止后台进程步骤，以及以**新鲜反馈与现场观察**确认安全空闲态的方法。
+6. **需回传诊断产物**：明确需保存与回传的日志/CSV/MCAP/rosbag 路径及时间窗。

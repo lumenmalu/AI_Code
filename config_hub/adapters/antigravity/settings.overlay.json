@@ -15,8 +15,11 @@
     "statusLine": {
       "type": "command",
       "command": "${HOME}/.gemini/antigravity-cli/statusline.sh",
-      "stack_with_default": true,
-      "padding": 1
+      "stack_with_default": true
+    },
+    "title": {
+      "type": "command",
+      "command": "${HOME}/.gemini/antigravity-cli/title.sh"
     }
   },
   "unset": []

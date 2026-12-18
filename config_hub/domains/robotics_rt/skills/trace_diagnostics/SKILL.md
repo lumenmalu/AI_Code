@@ -1,26 +1,22 @@
 ---
 name: trace-diagnostics
-description: Analyze robot telemetry CSVs, rosbag recordings, control loop timing logs, or offline replay traces. Use when diagnosing jitter, deadline misses, tracking error, latency, contact spikes, oscillation, or sim-vs-real discrepancies.
+description: 用 CSV、rosbag/MCAP 或回放定位抖动、断档、跟踪误差、振荡和接触异常。
 ---
 
-# Robotics Telemetry & Trace Diagnostics
+# 机器人遥测与录包省 Token 诊断流程
 
-Follow an evidence-first workflow when analyzing logs, CSV telemetry, or bag recordings.
+**严格遵循「先脚本摘要、再定向切片」**：禁止把大日志、整份 CSV 或全量 topic dump 直接读进上下文；用简洁 Python/awk 脚本计算指标并输出可复现命令。
 
-## 1. Anchor Data Provenance
-Always state at the top of the analysis:
-- Exact file path(s), time window, sample count, and nominal loop rate.
-- Relevant config/model/firmware version if recorded.
-- Clearly separate **measured facts**, **computed inferences**, and **unverified hypotheses**.
+## 1. 锚定数据溯源
+在报告顶部写明：精确文件路径、时间窗、样本量、标称周期/频率、固件/构建/标定版本；明确区分**实测事实**、**推算结果**与**待证假设**。
 
-## 2. Core Quantitative Metrics
-Compute and report (using concise Python/awk scripts over the actual data—never eyeball):
-- **Timing & jitter**: Effective Hz, `dt` distribution (`p50`, `p95`, `p99`, `max`), deadline miss count, gap count (`dt > 2 * T_nom`).
-- **Freshness & latency**: Sensor frame age (`t_consume - t_source`), duplicate/frozen frame runs, transport delay vs nominal period.
-- **Tracking & smoothness**: Position/velocity tracking RMSE & peak error, command vs measured lag, acceleration/jerk spikes, oscillatory frequency peaks (FFT/zero-crossings if resonance suspected).
-- **Safety margins**: Minimum clearance / limit headroom, torque/current peak ratios, trigger timestamps of warnings, saturations, or fault transitions.
+## 2. 时钟域与定量核心指标
+- **时钟与新鲜度**：先核对时钟域、重启、回绕与同步误差；源序号或源时间推进才算新样本；跨时钟先估偏移与漂移，无法对齐时分别报告间隔与断档。
+- **时序与抖动**：按设备/线程统计有效 Hz、`dt` 分布（`p50`/`p95`/`p99`/`max`）、deadline miss 与 `dt > 2 * T_nom` 断档，区分源端丢帧、排队、处理超时与录包缺失。
+- **跟踪与平滑性**：按需计算位置/速度 RMSE、峰值误差、指令-实测滞后、加速度与 jerk 尖峰；频谱分析前检查采样均匀性与混叠。
+- **安全裕度**：定位最小余量、限幅/饱和区间、力矩/电流峰值比以及告警与故障跳变时刻。
 
-## 3. Root-Cause Isolation
-- Align events on a **single monotonic timeline** around the first anomaly (do not confuse downstream symptoms with the triggering tick).
-- Check whether the offline code reproduces the online decision when fed the same recorded inputs (single implementation principle).
-- If a hypothesis cannot be proven from the current trace, list the exact additional telemetry signal(s) or experiment needed.
+## 3. 根因隔离与闭环
+- 围绕**首次异常 tick** 在单一单调时间线上对齐上下游事件，不把下游症状误作根因。
+- 用与在线一致的核心实现做离线回放，核对是否复现线上决策。
+- 证据不足时，列出能区分竞争假设的**最少新增信号或验证实验**。
