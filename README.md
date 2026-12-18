@@ -2,7 +2,7 @@
 
 本仓库统一管理 **Claude Code / Codex / Antigravity (`agy`)** 的两大基础设施：
 
-1. **多 AI 配置管控中心（[`config_hub/`](config_hub/ARCHITECTURE.md) + `bin/ai_config`）**：把跨项目通用的个人基线（L1）、实时机器人领域条件规则与开放标准 Skills（L2）、各 AI 的声明式配置补丁（不锁模型、不削弱原生能力、不混入单项目细节）纳入 Git 唯一真源；随时一键体检、脱敏导出、跨 AI 盲审，重装/换机 10 秒复原。
+1. **多 AI 配置管控中心（[`config_hub/`](config_hub/ARCHITECTURE.md) + `bin/ai_config`）**：把跨项目通用的个人基线（L1）、实时机器人领域条件规则与开放标准 Skills（L2）、各 AI 的声明式配置补丁（不锁模型、不削弱原生能力、不混入单项目细节）纳入 Git 唯一真源；随时一键体检、脱敏导出、跨 AI 盲审，按目标预演、同步和回滚。
 2. **远程开发与真机门禁（`bin/ai_remote` + `hosts.d/` + `lib/`）**：在本地运行三大 AI CLI，通过 SSHFS 编辑远程电脑代码，编译、测试、运行通过 SSH 在远程执行；远程电脑**不安装任何 AI 工具**，只需要 sshd。
 
 ---
@@ -12,8 +12,10 @@
 ```bash
 ./bin/ai_config overview               # 全景总览：每个 AI 工具上你的全部个人规则、Skills、Hooks、MCP、插件与可还原备份
 ./bin/ai_config status                 # 一屏查看 Claude / Codex / agy 的版本、模型、规则体积、Skills/插件与健康度
-./bin/ai_config doctor                 # 防削弱自动体检（抓思考语言限制、effort 降档、死路径、失效软链、插件膨胀、单项目泄漏）
-./bin/ai_config inspect all            # 查看各 AI 当前生效的完整配置（自动脱敏密钥）
+./bin/ai_config doctor                 # 防削弱自动体检（静态预算、思考语言限制、effort 降档、死路径、失效软链、脚本/规则单项目泄漏）
+./bin/ai_config inspect all            # 查看各 AI 磁盘配置摘要（自动脱敏，分享前复核）
+./bin/ai_config diff claude --rules-only     # 仅看规则和技能变化（不动 settings 与状态栏）
+./bin/ai_config apply claude --rules-only --dry-run  # 仅同步规则和技能的演练
 ./bin/ai_config diff antigravity       # 只读预览与 config_hub 真源的精确差异（支持 antigravity/claude/codex/all）
 ./bin/ai_config apply antigravity --dry-run  # 演练应用（不落盘）
 ./bin/ai_config apply antigravity            # 仅对显式指定的单个 AI 事务式应用（原子写入 + 自动生成可还原快照）
@@ -22,7 +24,7 @@
 ./bin/ai_config export                 # 导出脱敏审计快照到 ~/.local/state/ai_config/exports/(仓库外,0600)
 ```
 
-- **设计原理、四层隔离、防削弱五铁律与自进化 5 步流水线**：详见 [`config_hub/ARCHITECTURE.md`](config_hub/ARCHITECTURE.md) 与 [`config_hub/manifest.toml`](config_hub/manifest.toml)。
+- **设计原理、防削弱五铁律、省 Token 实践、多 AI 并行与配对评测**：详见 [`config_hub/ARCHITECTURE.md`](config_hub/ARCHITECTURE.md) 与 [`config_hub/manifest.toml`](config_hub/manifest.toml)。
 - **跨 AI 盲审与外部技巧吸收提示词**：[`config_hub/prompts/`](config_hub/prompts/)。
 
 ## 一步启用全局快捷命令（可选，建议放到 `~/.bashrc`）
@@ -36,7 +38,16 @@ source ~/.bashrc
 
 ```bash
 ai_remote agy open nvidia-57-100:atom_robot_test
+ai_remote claude open nvidia-57-100:atom_robot_test
+
+# 以下三个入口任选一个写入同一工作树，并行修改请使用不同工作树
+ai_remote claude open nvidia-57-100:atom_robot_test_worktree_human_interaction
+ai_remote agy open nvidia-57-100:atom_robot_test_worktree_human_interaction
+ai_remote codex open nvidia-57-100:atom_robot_test_worktree_human_interaction
+
+# 新建 worktree 分支，以下命令二选一
 ai_remote claude worktree nvidia-57-100:atom_robot_test human_interaction
+ai_remote agy worktree nvidia-57-100:atom_robot_test human_interaction
 ai_config overview
 ai_history -k 头部随动
 ai_session_export --list
@@ -154,7 +165,10 @@ REWRITE_BASH="yes"                                 # 或写进 conf 常开(只�
 hosts.d 里的主机默认 `ROBOT="yes"`，即连接着真实执行器。对这类主机：
 
 - **禁止跳过权限**：拒绝 `-y`。conf 里写 `SKIP_PERMISSIONS=yes`、`SANDBOX_MODE=danger-full-access`，或给 agy 加跳过权限的参数，启动前就会报错。
-- **钉死人工确认**：启动时显式指定权限模式，覆盖各工具全局配置里的自动模式：Claude `--permission-mode manual`、Codex `-a on-request`、agy `--mode accept-edits`，并经会话专用 `--settings` 注入 `permissions.ask: ["command(*)"]`，每条命令都要确认（agy 1.5.19 的 ask 规则每次都询问、Auto 模式下也生效；全局 settings 里已有的 allow/deny 原样带上，全局 settings 不是合法 JSON 时拒绝启动）。经 `--` 透传或写在 `AGY_EXTRA_ARGS` 里的只能是同等或更严的模式（Claude `manual`/`plan`，agy `accept-edits`/`plan`）。`ROBOT=no` 的主机不钉，沿用全局配置（如 auto）。
+- **审批档位（`ROBOT_APPROVAL`）**：
+  - `strict`（默认）：启动时钉死逐次人工确认，覆盖全局自动模式（Claude `--permission-mode manual`、Codex `-a on-request`、agy `--mode accept-edits` + `permissions.ask: ["command(*)"]`）。
+  - `guarded-auto`（可在 `hosts.d/<主机>.conf` 按主机显式启用）：放行常规开发/编译/只读命令以提效（Claude `--permission-mode auto` + `guard-bash.sh --ask-high-risk` 对 `git commit/push`/`rm -r`/包管理强制询问；Codex `--approve-for-me`；agy `toolPermission: "always-proceed"` + 按 token 匹配的本地 `deny`/`ask` 与禁直接 `*/ssh`），同时**完整保留全部底层真机 `deny` 硬门禁**（`remote-guard.sh` + Claude `PreToolUse`）。需对每条远程命令逐次人工确认请保持默认 `strict`。
+  - 经 `--` 透传或写在 `AGY_EXTRA_ARGS` 里的仍只允许同等或更严的模式；`ROBOT=no` 的主机沿用全局配置。
 - **命令门禁**：`open` 把会话专用的 `ssh`、`git` 包装放到 PATH 最前面，对三个 AI 都生效，实现见 [`lib/remote-guard.sh`](lib/remote-guard.sh)。
   - 只要 ssh 到任何一台真机主机，命令文本和经 stdin 传入的脚本（`bash -s`、heredoc）一旦命中 [`lib/robot-deny.regex`](lib/robot-deny.regex) 就拒绝，exit 126。规则覆盖 `ros2 launch/run`、`topic pub`、`service call`、`bag play`、`cansend`、`ip link set`、写串口 / GPIO / I2C / 寄存器、内核模块装卸、`kill`、容器启停、`systemctl`/`service`、`reboot`、`sudo`/`su`/`pkexec` 等；选项插在命令和子命令之间（`systemctl --user stop`、`docker compose -f x up`）同样拦截。远程命令以 `ssh -G` 的生效配置为准，`-F` 或 ssh 配置里的 `RemoteCommand` 也检查。
   - 会丢改动的操作（`git checkout/reset/clean/stash`、全仓库格式化，规则见 [`lib/repo-write.regex`](lib/repo-write.regex)；本地 git 别名按展开后的命令检查）：
@@ -232,6 +246,7 @@ Codex 和 agy 会原生读取 `AGENTS.md`。2026-11-28 在临时仓库实测：a
 **第 3 步（可选）：单独导出某次会话为干净的 Markdown**
 
 统一使用 `./bin/ai_session_export`（同时支持 **agy / Claude Code / Codex**，自动脱敏密钥、原子写入），默认输出到本仓库的 [`session_exports/`](session_exports/README.md) 两个隔离目录：
+
 - `session_exports/local_only/`：**默认（不提交，已写入 `.gitignore`，权限 `0700/0600`）**
 - `session_exports/shared/`：**显式加 `--shared` / `--commit` 才写入（Git 跟踪，强制脱敏，拒绝 `--no-mask`）**
 
@@ -246,6 +261,7 @@ Codex 和 agy 会原生读取 `AGENTS.md`。2026-11-28 在临时仓库实测：a
 也可通过 `-o <路径>` 或 `--stdout` 覆盖默认路径；Claude 会话内仍可用原生 `/export`。
 
 **保留期限**：
+
 - Claude 按默认设置，30 天后自动删除旧对话；要长期保留的，用第 3 步导出。
 - Codex 不自动删除。
 - agy 未查到官方说明。
@@ -265,18 +281,30 @@ sshfs 低于 3.7.6 时存在 CVE-2026-47187 和 CVE-2026-48711。Ubuntu 24.04 �
 
 ## 常见问题
 
-- **Warp 里误按 Ctrl+Z，提示 `[1]+ 已停止`**：进程只是被挂起，没有退出，对话也还在。在同一个终端输入 `fg` 回车；有多个任务时先 `jobs`，再 `fg %1`。不要按 `Ctrl+C`，那会终止进程。`fg` 提示没有这个任务时，进程已经结束，用上方向键取出原命令重新执行。关掉整个终端后要接着看对话，用下面的「查看历史对话」，不要用 `fg`。
+- **Warp 里误按 Ctrl+Z，提示 `[1]+ 已停止`**：进程只是被挂起，没有退出，对话也还在。在同一个终端输入 `fg` 回车；有多个任务时先 `jobs`，再 `fg %1`。不要按 `Ctrl+C`，那会终止进程。`fg` 提示没有这个任务时，进程已经结束，用上方向键取出原命令重新执行。关掉整个终端后要接着看对话，用上面的「查看历史对话」，不要用 `fg`。
 - **挂载失效或卡住**：重新 `open`/`mount` 会自动恢复，也可以 `umount <主机> --force`。
 - **`/dev/fuse` 不存在**：`sudo modprobe fuse && sudo apt install fuse3`。
 - **Codex 无法 ssh**：脚本已经加了 `-c sandbox_workspace_write.network_access=true`。如果 Codex 沙箱报 `bwrap: setting up uid map`，原因是 Ubuntu 的 `kernel.apparmor_restrict_unprivileged_userns=1`。
 - **有线还是无线**：优先有线。`nvidia-57-100`（有线）和 `10.17.18.33`（无线）是同一台机器。2026-11-27 实测：有线 RTT 0.2 ms、吞吐约 470 Mbit/s；无线 RTT 2.4 ms、吞吐约 29 Mbit/s。
 - **全仓库搜索慢**：经 sshfs 在本地扫全仓库要 2–8 s，远程 `rg` 只要 0.02–0.04 s。开发说明里已经要求 AI 在远程搜索。
 
+## 辅助工具（`tools/`）
+
+| 工具 | 用途 |
+|---|---|
+| [`tools/ai-history.sh`](tools/ai-history.sh)（`bin/ai_history`） | 三端只读历史检索与恢复命令生成（`agy` 融合 `history.jsonl` + `conversation_summaries.db`） |
+| [`tools/ai_session_export.py`](tools/ai_session_export.py)（`bin/ai_session_export`） | 单会话脱敏 Markdown 导出 |
+| [`tools/backup-ai-logs.sh`](tools/backup-ai-logs.sh) | 增量备份三端本地会话（含 agy SQLite 一致快照、`conversation_summaries.db` 与 `brain/`） |
+| [`tools/compare_ai_runs.py`](tools/compare_ai_runs.py) | 离线配对评测统计（通过率、退化、每通过项 token/耗时对比） |
+| [`tools/kitt_clangd_mcp.py`](tools/kitt_clangd_mcp.py) | 远程只读 `clangd` C++ 语义索引 MCP（支持 `REMOTE_CLANGD_*` 环境变量与自动路径推导） |
+| [`tools/ros2_readonly_mcp.py`](tools/ros2_readonly_mcp.py) | 严格只读白名单 ROS 2 诊断与相机单帧抓取 MCP |
+| [`tools/install-sshfs.sh`](tools/install-sshfs.sh) | 校验 sha256 与 GPG 签名编译安装 sshfs ≥ 3.7.7 |
+
 ## 测试
 
 ```bash
-tests/run.sh                    # 全部离线测试：SSHFS / 门禁 / worktree / tools（shell 用例）+ config_hub（python unittest），约 65 s
-python3 -I -m unittest discover -s tests -p "test_*.py"   # 只跑 config_hub
-shellcheck -S warning lib/*.sh tools/*.sh tests/run.sh config_hub/scripts/statusline.sh bin/ai_remote bin/ai_config */*-ssh/remote-*.sh
-                                # 与 CI 同版本: pipx install shellcheck-py==0.11.0.1(或装进任意 venv)
+tests/run.sh                                              # 全量离线测试：SSHFS / 门禁 / worktree / tools + Python 单测
+python3 -I -m unittest discover -s tests -p "test_*.py"   # 只跑 Python 单元测试（config_hub / session_export / compare_ai_runs / mcp_tools）
+shellcheck -S warning bin/* lib/*.sh lib/adapters/*.sh tools/*.sh config_hub/scripts/*.sh tests/run.sh
+git diff --check
 ```

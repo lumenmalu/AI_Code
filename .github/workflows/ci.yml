@@ -25,11 +25,11 @@ jobs:
           pipx install shellcheck-py==0.11.0.1   # 系统 Python 受 PEP 668 限制,不能 pip --user
       - name: Syntax check
         run: |
-          for f in bin/* lib/*.sh lib/adapters/*.sh tools/*.sh tests/run.sh config_hub/scripts/statusline.sh; do
+          for f in bin/* lib/*.sh lib/adapters/*.sh tools/*.sh tests/run.sh config_hub/scripts/*.sh; do
             bash -n "$f"
           done
-          python3 -m py_compile config_hub/scripts/config_manager.py tools/ai_session_export.py tests/test_config_hub.py tests/test_session_export.py
+          python3 -m py_compile config_hub/scripts/*.py tools/*.py tests/test_*.py
       - name: shellcheck (warning 及以上)
-        run: shellcheck --severity=warning bin/* lib/*.sh lib/adapters/*.sh tools/*.sh tests/run.sh config_hub/scripts/statusline.sh
+        run: shellcheck --severity=warning bin/* lib/*.sh lib/adapters/*.sh tools/*.sh tests/run.sh config_hub/scripts/*.sh
       - name: Offline test suite (stubs only, no network or mounts)
         run: tests/run.sh

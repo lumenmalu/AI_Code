@@ -299,6 +299,22 @@ out="$("$CX" open robo:a 2>&1)"
 check "ROBOT=no 时 codex 不钉 -a" bash -c "grep -q 'LAUNCH codex' <<<\"\$0\" && ! grep -q -- ' -a ' <<<\"\$0\"" "$out"
 out="$("$AG" open robo:a 2>&1)"
 check "ROBOT=no 时 agy 不钉 --mode、不注入 --settings" bash -c "grep -q 'LAUNCH agy' <<<\"\$0\" && ! grep -q -- '--mode' <<<\"\$0\" && ! grep -q -- '--settings' <<<\"\$0\"" "$out"
+
+echo "== ROBOT_APPROVAL=guarded-auto(保留真机门禁,常规命令自动放行,三端实测合法参数与 token 规则)"
+sed -i 's/^ROBOT="no"; //' "$T/hosts/robo.conf"
+printf 'ROBOT_APPROVAL="guarded-auto"\nDENY_REGEX_EXTRA=("scripts/arm_app/run\\\\.sh")\n' >> "$T/hosts/robo.conf"
+out="$("$CL" open robo:a 2>&1)"
+check "guarded-auto: claude 传 --permission-mode auto 且 PreToolUse 带 --ask-high-risk" bash -c "grep -q -- '--permission-mode auto' <<<\"\$0\" && grep -q -- '--settings' <<<\"\$0\" && jq -r '.hooks.PreToolUse[0].hooks[0].command' '$T/last/claude-settings.json' | grep -q -- '--ask-high-risk'" "$out"
+out="$("$CX" open robo:a 2>&1)"
+check "guarded-auto: codex 用 --approve-for-me(兼容 codex-cli 0.177.4,不传已移除的 -a on-failure)" bash -c "grep -q -- '--approve-for-me' <<<\"\$0\" && ! grep -q -- 'on-failure' <<<\"\$0\" && ! grep -q -- '--sandbox' <<<\"\$0\"" "$out"
+out="$("$AG" open robo:a 2>&1)"
+check "guarded-auto: agy 注入无空格 token 级 deny/ask(含 ^.*/ssh$、DENY_REGEX_EXTRA 与 ^rm$)" bash -c "grep -q -- '--settings' <<<\"\$0\" && jq -e '.toolPermission == \"always-proceed\" and (.permissions.ask | index(\"command(*)\") == null) and (.permissions.ask | index(\"command(regex:^rm$)\") != null) and (.permissions.deny | any(contains(\"^.*/ssh$\"))) and (.permissions.deny | any(contains(\"scripts/arm_app/run\"))) and (.permissions.ask | any(contains(\"commit\")))' '$T/last/agy-settings.json' >/dev/null" "$out"
+sed -i '/^ROBOT_APPROVAL=/d; /^DENY_REGEX_EXTRA=/d' "$T/hosts/robo.conf"
+printf 'ROBOT_APPROVAL="bad-mode"\n' >> "$T/hosts/robo.conf"
+out="$("$AG" open robo:a 2>&1)"; rc=$?
+check "非法 ROBOT_APPROVAL 值被拒(fail closed)" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
+sed -i '/^ROBOT_APPROVAL=/d' "$T/hosts/robo.conf"
+sed -i 's/^REMOTE_USER/ROBOT="no"; REMOTE_USER/' "$T/hosts/robo.conf"
 "$CL" umount robo --force >/dev/null 2>&1
 
 echo "== 会话门禁(PATH 前置 ssh/git 包装,Claude/Codex 一致)"
@@ -375,7 +391,7 @@ o="$(run_ai "$CL" "echo 'ros2 launch x' | ssh robo 'cat > $T/data.txt'")"
 check "stdin 是数据(远程命令不是解释器): 不检查内容,放行" bash -c "grep -q 'rc=0' <<<\"\$0\" && grep -q 'ros2 launch x' '$T/data.txt'" "$o"
 o="$(RC_STDIN_MAX=16 run_ai "$CL" "printf 'echo 0123456789abcdef0123\n' | ssh robo bash -s")"
 check "真机主机上 stdin 脚本超过上限无法检查: 拒绝" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '无法检查' <<<\"\$0\"" "$o"
-o="$(RC_STDIN_TIMEOUT=1 run_ai "$CL" "sleep 30 | ssh robo bash -s")"
+o="$(RC_STDIN_TIMEOUT=1 run_ai "$CL" "sleep 4 | ssh robo bash -s")"
 check "真机主机上 stdin 迟迟不结束(流式/交互): 超时后拒绝,不挂住" bash -c "grep -q 'rc=126' <<<\"\$0\" && grep -q '未结束' <<<\"\$0\"" "$o"
 o="$(RC_STDIN_TIMEOUT=1 STUB_RUN='(echo "echo streamed-ok"; sleep 2) | ssh devbox bash -s; echo rc=$?' "$CL" open robo:a 2>&1)"
 check "非真机主机上流式 stdin: 超时后改为流式转发,内容完整" bash -c "grep -q 'streamed-ok' <<<\"\$0\" && grep -q 'rc=0' <<<\"\$0\"" "$o"
@@ -547,10 +563,11 @@ out="$("$AG" open robo:a -- --mode auto 2>&1)"; rc=$?
 check "拒绝经 -- 透传 agy 的 --mode auto" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
 out="$("$AG" open robo:a -- --mode plan 2>&1)"
 check "  --mode plan 正常透传" bash -c "grep -q 'LAUNCH agy.*--mode plan' <<<\"\$0\"" "$out"
-for args in "$CL|--bare" "$CL|--permission-mode auto" "$CL|--permission-mode=auto" "$CL|--allowedTools Bash" "$CL|--allowed-tools=Bash" \
-            "$CX|-a never" "$CX|--ask-for-approval=never" "$CX|--approve-for-me" "$CX|--full-auto" "$CX|-c approval_policy=never" \
-            "$CX|--config sandbox_mode=danger-full-access" "$CX|-c=developer_instructions=x" "$CX|-s danger-full-access" "$CX|-p myprofile" \
-            "$CX|--dangerously-bypass-hook-trust" "$AG|--yolo=true" "$AG|--settings {}"; do
+for args in "$CL|--bare" "$CL|--safe-mode" "$CL|--permission-mode auto" "$CL|--permission-mode=auto" "$CL|--allowedTools Bash" "$CL|--allowed-tools=Bash" \
+            "$CX|-a never" "$CX|-anever" "$CX|--ask-for-approval=never" "$CX|--approve-for-me" "$CX|--not-so-yolo" "$CX|--full-auto" \
+            "$CX|-c approval_policy=never" "$CX|-capproval_policy=never" "$CX|--config sandbox_mode=danger-full-access" "$CX|-c=developer_instructions=x" \
+            "$CX|-s danger-full-access" "$CX|-sdanger-full-access" "$CX|-p myprofile" "$CX|-pmyprofile" \
+            "$CX|--dangerously-bypass-hook-trust" "$AG|--yolo=true" "$AG|--settings {}" "$AG|-settings /tmp/x.json" "$AG|-mode auto" "$AG|-mode=auto"; do
     e="${args%%|*}" a="${args#*|}"
     out="$("$e" open robo:a -- $a 2>&1)"; rc=$?
     check "拒绝经 -- 透传削弱门禁/权限的参数: $(basename "$e") $a" bash -c "[[ $rc -ne 0 ]] && ! grep -q LAUNCH <<<\"\$0\"" "$out"
@@ -589,16 +606,28 @@ check "未放在 -- 之后的未知参数仍被拒绝" bash -c "[[ $rc -ne 0 ]] 
 
 echo "== tools/backup-ai-logs.sh"
 B="$ROOT/tools/backup-ai-logs.sh"; H="$T/bk"
-mkdir -p "$H/claude/projects/p1" "$H/codex/sessions/2026/11/28" "$H/agy/conversations" "$H/cfg"
+mkdir -p "$H/claude/projects/p1" "$H/codex/sessions/2026/11/28" "$H/agy/conversations" "$H/agy/brain/c1/.system_generated/logs" "$H/cfg"
 echo '{"prompt":"hi"}' > "$H/claude/projects/p1/s1.jsonl"
 echo '{"r":1}' > "$H/codex/sessions/2026/11/28/rollout-1.jsonl"; echo '{"p":1}' > "$H/codex/history.jsonl"
+echo '{"type":"USER_INPUT"}' > "$H/agy/brain/c1/.system_generated/logs/transcript.jsonl"
 python3 -I -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table m(t)'); c.execute(\"insert into m values('agy-msg')\"); c.commit()" "$H/agy/conversations/c1.db"
+python3 -I -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('create table s(k)'); c.execute(\"insert into s values('sum-ok')\"); c.commit()" "$H/agy/conversation_summaries.db"
 bk() { AI_LOGS_DIR="$H/out" CLAUDE_CONFIG_DIR="$H/claude" CODEX_HOME="$H/codex" AGY_DIR="$H/agy" XDG_CONFIG_HOME="$H/cfg" "$B" "$@"; }
 bk --dry-run >/dev/null 2>&1
 check "--dry-run 不复制" test ! -e "$H/out/raw/claude/projects/p1/s1.jsonl"
 out="$(bk 2>&1)"; rc=$?
-check "备份三个工具的记录(含 agy SQLite 一致快照)" bash -c "[[ $rc -eq 0 && -f '$H/out/raw/claude/projects/p1/s1.jsonl' && -f '$H/out/raw/codex/sessions/2026/11/28/rollout-1.jsonl' && -f '$H/out/raw/codex/history.jsonl' ]] && python3 -I -c \"import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select t from m').fetchone()[0]=='agy-msg'\" '$H/out/raw/agy/conversations/c1.db'"
+check "备份三个工具的记录(含 agy SQLite、summaries 与 brain 快照)" bash -c "[[ $rc -eq 0 && -f '$H/out/raw/claude/projects/p1/s1.jsonl' && -f '$H/out/raw/codex/sessions/2026/11/28/rollout-1.jsonl' && -f '$H/out/raw/codex/history.jsonl' && -f '$H/out/raw/agy/brain/c1/.system_generated/logs/transcript.jsonl' ]] && python3 -I -c \"import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select t from m').fetchone()[0]=='agy-msg'; assert sqlite3.connect(sys.argv[2]).execute('select k from s').fetchone()[0]=='sum-ok'\" '$H/out/raw/agy/conversations/c1.db' '$H/out/raw/agy/conversation_summaries.db'"
 check "  备份目录权限 700" bash -c "[[ \$(stat -c %a '$H/out') == 700 ]]"
+# 回归: 残留损坏 .tmp 自动清理恢复; 单个损坏 .db 告警但不中断其余来源备份
+printf 'corrupt-tmp' > "$H/out/raw/agy/conversation_summaries.db.tmp"
+touch "$H/agy/conversation_summaries.db"
+bk >/dev/null 2>&1; rc=$?
+check "残留损坏 .tmp 自动清理且 SQLite 备份成功(回归)" bash -c "[[ $rc -eq 0 && ! -e '$H/out/raw/agy/conversation_summaries.db.tmp' ]]"
+printf 'not-sqlite' > "$H/agy/conversations/bad.db"
+echo '{"type":"USER_INPUT","extra":1}' > "$H/agy/brain/c1/.system_generated/logs/extra.jsonl"
+out="$(bk 2>&1)"; rc=$?
+check "单个损坏 SQLite 告警非 0 退出但仍继续备份后续 brain/(回归)" bash -c "[[ $rc -ne 0 && -f '$H/out/raw/agy/brain/c1/.system_generated/logs/extra.jsonl' ]] && grep -q 'SQLite 备份失败' <<<\"\$0\"" "$out"
+rm -f "$H/agy/conversations/bad.db"
 rm "$H/claude/projects/p1/s1.jsonl"; echo '{"prompt":"new"}' > "$H/claude/projects/p1/s2.jsonl"
 bk >/dev/null 2>&1
 check "源端被清理(如 Claude 30 天清理)的会话在备份中保留,新会话增量加入" bash -c "[[ -f '$H/out/raw/claude/projects/p1/s1.jsonl' && -f '$H/out/raw/claude/projects/p1/s2.jsonl' ]]"
@@ -628,16 +657,67 @@ mkdir -p "$Hh/claude/projects/-mnt-robo-a" "$Hh/codex/sessions/2026/11/28" "$Hh/
 printf '%s\n' '{"type":"user","cwd":"'"$T/mnt/robo/a"'","message":{"role":"user","content":"<command-name>/clear</command-name>"}}' \
     '{"type":"user","cwd":"'"$T/mnt/robo/a"'","message":{"role":"user","content":"修复头部随动的抖动问题"}}' \
     '{"type":"assistant","message":{"content":[{"type":"text","text":"已定位 needle-x"}]}}' > "$Hh/claude/projects/-mnt-robo-a/sid-111.jsonl"
+printf '%s\n' '{"type":"user","cwd":"'"$T/mnt/robo/a/"'","message":{"role":"user","content":[{"type":"text","text":"数组内容块首条提问"}]}}' > "$Hh/claude/projects/-mnt-robo-a/sid-arr.jsonl"
 printf '%s\n' '{"type":"session_meta","payload":{"id":"cx-222","cwd":"/tmp/elsewhere"}}' \
     '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions"}]}}' \
     '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"给 IMU 驱动加单测"}]}}' > "$Hh/codex/sessions/2026/11/28/rollout-x.jsonl"
+# >128KB Codex rollout 文件,回归验证 -k 不会因 pipefail+SIGPIPE(141) 误丢匹配对话
+{
+    printf '%s\n' '{"type":"session_meta","payload":{"id":"cx-big","cwd":"/tmp/big"}}'
+    printf '%s\n' '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"大文件检索 big-needle-77"}]}}'
+    python3 -I -c 'print("{\"pad\":\"" + "x"*2000 + "\"}\n" * 80)'
+} > "$Hh/codex/sessions/2026/11/28/rollout-big.jsonl"
 printf '%s\n' '{"display":"/model","timestamp":1795612954190,"workspace":"/w","conversationId":"ag-333"}' \
-    '{"display":"/plan 重构标定流程","timestamp":1795612960000,"workspace":"/w","conversationId":"ag-333"}' > "$Hh/agy/history.jsonl"
+    '{"display":"/plan 重构标定流程","timestamp":1795612960000,"workspace":"/w","conversationId":"ag-333"}' \
+    '{"display":"第一行\n第二行\t含制表符\n第三行\n第四行","timestamp":1795612980000,"workspace":"/w2","conversationId":"ag-ml1"}' \
+    '{"display":"单行对话二","timestamp":1795612950000,"workspace":"","conversationId":"ag-ml2"}' \
+    '{"display":"空白ID应跳过","timestamp":1795612990000,"workspace":"/bad","conversationId":"   "}' > "$Hh/agy/history.jsonl"
+mkdir -p "$Hh/codex/archived_sessions/2026/11/20"
+printf '%s\n' '{"type":"session_meta","payload":{"id":"cx-arch","cwd":"/tmp/arch"}}' \
+    '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"   归档会话测试   "}]}}' > "$Hh/codex/archived_sessions/2026/11/20/rollout-arch.jsonl"
+python3 -I - "$Hh/agy/conversation_summaries.db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("""CREATE TABLE conversation_summaries (
+    conversation_id text PRIMARY KEY, title text, preview text,
+    last_modified_time text, workspace_uris text,
+    nesting_depth integer, parent_conversation_id text, step_count integer
+)""")
+con.execute("""CREATE TABLE conversations_fts (
+    conversation_id text, title text, user_body text, agent_body text
+)""")
+con.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)", (
+    "ag-db-only", "数据库独有标题", "仅存于DB的根会话预览",
+    "2026-11-20 10:00:00+00:00", '["file:///tmp/dbws"]', 0, "", 5
+))
+con.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)", (
+    "ag-sub-ignore", "子代理", "应被过滤",
+    "2026-11-29 10:00:00+00:00", '["file:///tmp/dbws"]', 1, "ag-db-only", 3
+))
+con.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)", (
+    "ag-empty-zero", "", "",
+    "0001-01-01 00:00:00+00:00", '[]', 0, "", 0
+))
+con.execute("INSERT INTO conversations_fts VALUES (?,?,?,?)", (
+    "ag-db-only", "数据库独有标题", "用户问句", "回复里含 fts-needle-99"
+))
+con.commit(); con.close()
+PY
 ah() { CLAUDE_CONFIG_DIR="$Hh/claude" CODEX_HOME="$Hh/codex" AGY_DIR="$Hh/agy" REMOTE_AI_MOUNT_BASE="$T/mnt" "$AH" "$@"; }
 out="$(ah 2>&1)"
 check "列出三个工具的对话: ID、目录、首条真实提示(跳过 /clear、AGENTS 注入、裸命令)" bash -c "grep -q 'sid-111' <<<\"\$0\" && grep -q '修复头部随动的抖动问题' <<<\"\$0\" && grep -q 'cx-222' <<<\"\$0\" && grep -q '给 IMU 驱动加单测' <<<\"\$0\" && grep -q 'ag-333' <<<\"\$0\" && grep -q '/plan 重构标定流程' <<<\"\$0\" && ! grep -q 'AGENTS.md instructions' <<<\"\$0\"" "$out"
 check "  挂载点下的对话给出经本工具恢复的命令" bash -c "grep -q 'bin/ai_remote claude open robo:a -- --resume sid-111' <<<\"\$0\"" "$out"
+check "  claude 支持数组内容块且尾斜杠挂载目录仍能识别为 ai_remote(回归)" bash -c "grep -q '数组内容块首条提问' <<<\"\$0\" && grep -q 'bin/ai_remote claude open robo:a -- --resume sid-arr' <<<\"\$0\"" "$out"
 check "  其他目录给出 cd + 原生恢复命令" bash -c "grep -q 'cd /tmp/elsewhere && codex resume cx-222' <<<\"\$0\"" "$out"
+check "  codex 同时检索 archived_sessions 且裁剪首尾空白" bash -c "grep -q 'cx-arch' <<<\"\$0\" && grep -q '归档会话测试' <<<\"\$0\"" "$out"
+out_cxb="$(ah codex -k big-needle-77 2>&1)"
+check "  codex -k 在 >128KB 大文件上不因 SIGPIPE 漏匹配(回归)" bash -c "grep -q 'cx-big' <<<\"\$0\"" "$out_cxb"
+out_agy2="$(ah agy -n 3 2>&1)"
+check "agy: 多行提示词不拆行、空白 ID 跳过、缺 workspace 不输出 cd \\?(回归)" bash -c "grep -q 'ag-ml1' <<<\"\$0\" && grep -q '第一行 第二行 含制表符 第三行 第四行' <<<\"\$0\" && grep -q 'ag-333' <<<\"\$0\" && grep -q 'ag-ml2' <<<\"\$0\" && grep -q 'cd \. && agy -r ag-ml2' <<<\"\$0\" && ! grep -q 'cd \\\\?' <<<\"\$0\" && ! grep -q \"cd ''\" <<<\"\$0\" && ! grep -q '/bad' <<<\"\$0\"" "$out_agy2"
+out_agy_all="$(ah agy -n 10 2>&1)"
+check "agy: 融合 conversation_summaries.db(补回未进 history.jsonl 的主对话,排除子代理与空会话)" bash -c "grep -q 'ag-db-only' <<<\"\$0\" && grep -q '/tmp/dbws' <<<\"\$0\" && ! grep -q 'ag-sub-ignore' <<<\"\$0\" && ! grep -q 'ag-empty-zero' <<<\"\$0\"" "$out_agy_all"
+out_agy_kw="$(ah agy -k fts-needle-99 2>&1)"
+check "agy: -k 支持检索 conversation_summaries.db 中的回复正文" bash -c "grep -q 'ag-db-only' <<<\"\$0\" && ! grep -q 'ag-333' <<<\"\$0\"" "$out_agy_kw"
 cp "$Hh/agy/history.jsonl" "$T/agy-hist.bak"
 printf '%s\n' '{"timestamp":1795612970000,"workspace":"/w","conversationId":"ag-444"}' '{"display":"trunc' >> "$Hh/agy/history.jsonl"
 out="$(ah agy 2>&1)"
@@ -649,9 +729,11 @@ check "-k 按内容(含 AI 回复)查找" bash -c "grep -q 'sid-111' <<<\"\$0\""
 out="$(ah claude -k no-such-word 2>&1)"
 check "  无匹配时提示" bash -c "grep -q '没有匹配的对话' <<<\"\$0\"" "$out"
 
-echo "== config_hub/scripts/statusline.sh"
+echo "== config_hub/scripts/statusline.sh & title.sh"
 SL="$ROOT/config_hub/scripts/statusline.sh"
-sl() { HOME="$T/slhome" REMOTE_AI_HOSTS_DIR="$T/hosts" "$SL" <<<"$1" 2>&1; }
+TL="$ROOT/config_hub/scripts/title.sh"
+sl() { HOME="$T/slhome" REMOTE_AI_HOSTS_DIR="$T/hosts" REMOTE_AI_STATUSLINE_NO_SSH=1 "$SL" <<<"$1" 2>&1; }
+tl() { "$TL" <<<"$1" 2>&1; }
 mkdir -p "$T/slhome/remote/slrobo/a" "$T/slhome/remote/devh/x" "$T/slhome/wt/.git"
 printf 'REMOTE_USER=u\nREMOTE_HOST=h\n' > "$T/hosts/slrobo.conf"
 echo "ref: refs/heads/feat/x" > "$T/slhome/wt/.git/HEAD"
@@ -661,12 +743,28 @@ o="$(sl '{"model":"gemini-x","cwd":"'"$T/slhome/wt"'"}')"
 check "model 为字符串时正常显示" bash -c "[[ \"\$0\" == 'gemini-x | MAIN:feat/x' ]]" "$o"
 o="$(sl '{"cwd":"'"$T/slhome/remote/slrobo/a"'"}')"
 check "conf 未写 ROBOT(默认 yes)显示真机标记" bash -c "grep -qF '[ROBOT:slrobo|GUARD]' <<<\"\$0\"" "$o"
+printf 'REMOTE_USER=u\n# ROBOT="no"\nROBOT="yes"\n# ROBOT_APPROVAL="guarded-auto"\nROBOT_APPROVAL="strict"\n' > "$T/hosts/slrobo.conf"
+o="$(sl '{"product":"antigravity","agent_state":"working","ctx":0,"context_window":{"used_percentage":"08"},"terminal_width":"080","subagents":["bad"],"cwd":"'"$T/slhome/remote/slrobo/a"'"}')"
+check "statusline: 注释行不误报 SSHFS/AUTO,非对象 subagents 与前导零 08/080 不崩溃(回归)" bash -c "grep -qF '[THINK]' <<<\"\$0\" && grep -qF 'ROBOT:slrobo' <<<\"\$0\" && grep -qF 'STRICT' <<<\"\$0\" && ! grep -qF 'AUTO' <<<\"\$0\" && ! grep -qF 'SSHFS' <<<\"\$0\"" "$o"
+printf 'REMOTE_USER=u\nROBOT="yes"\nROBOT_APPROVAL="guarded-auto"\n' > "$T/hosts/slrobo.conf"
+o="$(sl '{"product":"antigravity","agent_state":"working","cwd":"'"$T/slhome/remote/slrobo/a"'"}')"
+check "agy product 模式下输出纯 ASCII 动态状态与 GUARD-AUTO 标记" bash -c "grep -qF '[THINK]' <<<\"\$0\" && grep -qF 'ROBOT:slrobo' <<<\"\$0\" && grep -qF 'AUTO' <<<\"\$0\"" "$o"
+o="$(cd /tmp && timeout 2 env HOME="$T/slhome" REMOTE_AI_HOSTS_DIR="$T/hosts" REMOTE_AI_STATUSLINE_NO_SSH=1 "$SL" <<<'{"product":"antigravity","cwd":"."}' 2>&1)"; rc=$?
+check "statusline: 相对路径 cwd='.' 在非 git 目录不死循环(P0 回归)" bash -c "[[ $rc -eq 0 ]] && grep -qF '[READY]' <<<\"\$0\"" "$o"
 printf 'ROBOT="no"; REMOTE_USER=u\n' > "$T/hosts/devh.conf"
 o="$(sl '{"cwd":"'"$T/slhome/remote/devh/x"'"}')"
 check "  显式 ROBOT=no 显示 SSHFS" bash -c "grep -qF '[SSHFS:devh]' <<<\"\$0\"" "$o"
 rm -f "$T/hosts/devh.conf" "$T/hosts/slrobo.conf"
 o="$(sl '{"cwd":"'"$T/slhome/remote/nohost/x"'"}')"
 check "  找不到 conf 时按真机显示(fail closed)" bash -c "grep -qF '[ROBOT:nohost|GUARD]' <<<\"\$0\"" "$o"
+o="$(tl '{"agent_state":"tool_use","cwd":"/tmp/any_repo_worktree_nav_fix"}')"
+check "title.sh 通用剥离 *_worktree_* 前缀且输出纯 ASCII 状态" bash -c "[[ \"\$0\" == '[TOOL] nav_fix - agy' ]]" "$o"
+o="$(tl '{"tool_confirmation_pending":true,"cwd":"/tmp/demo_proj"}')"
+check "title.sh 待确认态优先显示 [!CONFIRM!]" bash -c "[[ \"\$0\" == '[!CONFIRM!] demo_proj - agy' ]]" "$o"
+o="$(tl '{"agent_state":"initializing","cwd":"--help"}')"
+check "title.sh 选项式 cwd(--help) 与 initializing 状态安全处理(回归)" bash -c "[[ \"\$0\" == '[INIT] --help - agy' ]]" "$o"
+o="$(tl '{"cwd":"/"}')"
+check "title.sh 根路径回退 workspace(回归)" bash -c "[[ \"\$0\" == '[READY] workspace - agy' ]]" "$o"
 
 echo "== guard-bash.sh"
 G="$ROOT/lib/guard-bash.sh" R="$ROOT/lib/robot-deny.regex"
@@ -702,6 +800,12 @@ check "规则文件缺失时阻止(fail closed)" bash -c "j() { :; }; echo '{\"t
 check "非法 JSON 时阻止" bash -c "echo 'not json' | '$G' '$R' >/dev/null 2>&1; [[ \$? -eq 2 ]]"
 printf '(unclosed\n' > "$T/badre"
 check "非法正则时阻止" bash -c "echo '{\"tool_input\":{\"command\":\"ls\"}}' | '$G' '$T/badre' >/dev/null 2>&1; [[ \$? -eq 2 ]]"
+o="$(j 'ssh robo "git push origin main"' | "$G" "$R" --ask-high-risk 2>&1)"; rc=$?
+check "guard-bash --ask-high-risk: git push 返回 permissionDecision=ask(回归)" bash -c "[[ $rc -eq 0 ]] && jq -e '.hookSpecificOutput.permissionDecision == \"ask\"' <<<\"\$0\" >/dev/null" "$o"
+o="$(j 'rm -rf /tmp/foo' | "$G" "$R" --ask-high-risk 2>&1)"; rc=$?
+check "guard-bash --ask-high-risk: rm -rf 返回 permissionDecision=ask" bash -c "[[ $rc -eq 0 ]] && jq -e '.hookSpecificOutput.permissionDecision == \"ask\"' <<<\"\$0\" >/dev/null" "$o"
+o="$(j 'ssh robo "cd /w && colcon build"' | "$G" "$R" --ask-high-risk 2>&1)"; rc=$?
+check "guard-bash --ask-high-risk: 常规编译命令静默放行" bash -c "[[ $rc -eq 0 && -z \"\$0\" ]]" "$o"
 
 echo "== settings 生成失败时 fail closed(回归)"
 mkdir -p "$T/badjq"; printf '#!/usr/bin/env bash\nexit 1\n' > "$T/badjq/jq"; chmod +x "$T/badjq/jq"
@@ -872,11 +976,11 @@ check "worktree 支持挂接已存在分支且连字符名规范为全称下划�
 "$CL" worktree-remove robo:proj_a_worktree_demo_x >/dev/null 2>&1
 git -C "$T/remote/proj_a" branch -D existing-br >/dev/null 2>&1
 
-echo "== config_hub(python unittest,临时 HOME)"
+echo "== Python 单元测试(临时 HOME)"
 if py_out="$(cd "$T" && python3 -I -m unittest discover -s "$ROOT/tests" -p "test_*.py" 2>&1)"; then
-    ok "config_hub 单元测试: $(grep -E "^Ran " <<<"$py_out")"
+    ok "Python 单元测试: $(grep -E "^Ran " <<<"$py_out")"
 else
-    bad "config_hub 单元测试失败:"; sed "s/^/       /" <<<"$py_out" | tail -40
+    bad "Python 单元测试失败:"; sed "s/^/       /" <<<"$py_out" | tail -40
 fi
 
 echo ""
