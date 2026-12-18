@@ -44,7 +44,7 @@ copy_tree() {
     local src="$1" dst="$2" out rc=0
     [[ -d "$src" ]] || { echo "  跳过(不存在): $src"; return 0; }
     mkdir -p "$dst"
-    out="$(rsync -a $DRY --itemize-changes --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' -- "$src/" "$dst/")" || rc=$?
+    out="$(rsync -a --no-devices --no-specials $DRY --itemize-changes --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' -- "$src/" "$dst/")" || rc=$?
     rsync_ok "$rc" "$src" || return 0
     printf '  %-40s 新增/更新 %s 个文件\n' "${src/#"$HOME"/\~}" "$(grep -c '^>f' <<<"$out" || true)"
 }
@@ -56,6 +56,52 @@ copy_file() {
     mkdir -p "$2"
     rsync -a $DRY -- "$1" "$2/" || rc=$?
     rsync_ok "$rc" "$1" || true
+}
+
+# _sqlite_backup_one <源.db> <目标.db>: 一致备份单个 SQLite 库(清理旧 .tmp、URI 转义防 # 截断、回写起始时间防 WAL 漏备)
+_sqlite_backup_one() {
+    python3 -I - "$1" "$2" <<'PY'
+import os, pathlib, sqlite3, sys, time
+src_p = pathlib.Path(sys.argv[1]).resolve()
+dst_p = pathlib.Path(sys.argv[2])
+tmp_p = dst_p.with_name(dst_p.name + ".tmp")
+t_start = time.time()
+try:
+    tmp_p.unlink(missing_ok=True)
+    src = sqlite3.connect(f"{src_p.as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        dst = sqlite3.connect(str(tmp_p))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    os.utime(tmp_p, (t_start, t_start))
+    os.replace(tmp_p, dst_p)
+except Exception:
+    tmp_p.unlink(missing_ok=True)
+    raise
+PY
+}
+
+# copy_sqlite_file <源.db> <目标.db>: 用 SQLite backup API 取单库一致快照(WAL 模式安全)
+copy_sqlite_file() {
+    local src="$1" dst="$2"
+    [[ -f "$src" ]] || return 0
+    mkdir -p "$(dirname "$dst")"
+    if [[ -n "$DRY" ]]; then
+        printf '  %-40s 将备份 SQLite 快照\n' "${src/#"$HOME"/\~}"
+        return 0
+    fi
+    [[ -f "$dst" && "$dst" -nt "$src" ]] \
+        && [[ ! -f "${src}-wal" || "$dst" -nt "${src}-wal" ]] && return 0
+    if ! _sqlite_backup_one "$src" "$dst"; then
+        echo "[WARN] SQLite 备份失败: $src" >&2
+        FAILED=1
+        return 0
+    fi
+    printf '  %-40s 已更新 SQLite 快照\n' "${src/#"$HOME"/\~}"
 }
 
 # copy_sqlite <源目录> <目标目录>: 对每个 .db 用 SQLite backup API 取一致快照(agy 运行中也安全)
@@ -70,13 +116,11 @@ copy_sqlite() {
             # WAL 模式下新写入先进 <库>-wal,主库 mtime 要等 checkpoint 才变: 两者都比快照旧才跳过
             [[ -f "$dst/${f##*/}" && "$dst/${f##*/}" -nt "$f" ]] \
                 && [[ ! -f "${f}-wal" || "$dst/${f##*/}" -nt "${f}-wal" ]] && continue
-            python3 -I - "$f" "$dst/${f##*/}" <<'PY' || die "SQLite 备份失败: $f"
-import sqlite3, sys
-src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-dst = sqlite3.connect(sys.argv[2] + ".tmp")
-src.backup(dst); dst.close(); src.close()
-import os; os.replace(sys.argv[2] + ".tmp", sys.argv[2])
-PY
+            if ! _sqlite_backup_one "$f" "$dst/${f##*/}"; then
+                echo "[WARN] SQLite 备份失败: $f" >&2
+                FAILED=1
+                continue
+            fi
         fi
         n=$((n + 1))
     done
@@ -96,6 +140,8 @@ backup() {
     copy_file "$CODEX_DIR/history.jsonl"      "$DEST/raw/codex"
     copy_file "$CODEX_DIR/session_index.jsonl" "$DEST/raw/codex"
     copy_sqlite "$AGY_DIR/conversations"      "$DEST/raw/agy/conversations"
+    copy_sqlite_file "$AGY_DIR/conversation_summaries.db" "$DEST/raw/agy/conversation_summaries.db"
+    copy_tree "$AGY_DIR/brain"                "$DEST/raw/agy/brain"
     copy_file "$AGY_DIR/history.jsonl"        "$DEST/raw/agy"
     (( FAILED )) && die "部分来源备份失败(见上方 WARN),LAST_BACKUP 未更新"
     [[ -n "$DRY" ]] || date '+%F %T' > "$DEST/raw/LAST_BACKUP"
