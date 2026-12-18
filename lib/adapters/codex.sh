@@ -32,9 +32,14 @@ tool_build_args() {
         return 0
     fi
     # SANDBOX_MODE 已在 load_host_config 校验(ROBOT=yes 禁止 danger-full-access)
-    TOOL_ARGS+=(--sandbox "$SANDBOX_MODE")
-    # 真机主机钉 on-request,覆盖全局 approval_policy(如 never);透传 -a 一律拒绝
-    [[ "$ROBOT" == yes ]] && TOOL_ARGS+=(-a on-request)
+    # codex-cli 0.177.4 实测: -a 仅接受 on-request/never(无 on-failure),
+    # 且 --approve-for-me 与 --sandbox / -a 互斥(自动采用 workspace-write 沙箱并经自动审查)。
+    if [[ "$ROBOT" == yes && "${ROBOT_APPROVAL:-strict}" == guarded-auto && "$SANDBOX_MODE" == workspace-write ]]; then
+        TOOL_ARGS+=(--approve-for-me)
+    else
+        TOOL_ARGS+=(--sandbox "$SANDBOX_MODE")
+        [[ "$ROBOT" == yes ]] && TOOL_ARGS+=(-a on-request)
+    fi
     # workspace-write 默认禁网,ssh 远程执行会被挡住
     if [[ "$SANDBOX_MODE" == workspace-write && "$CODEX_NETWORK" == yes ]]; then
         TOOL_ARGS+=(-c sandbox_workspace_write.network_access=true)

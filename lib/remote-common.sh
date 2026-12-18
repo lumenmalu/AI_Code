@@ -69,7 +69,7 @@ list_host_ids() {
 reset_host_vars() {
     REMOTE_USER="" REMOTE_HOST="" SSH_PORT="22" SSH_ALIAS=""
     REMOTE_DIR="" LOCAL_MOUNT="" DEFAULT_PROJECT=""
-    SKIP_PERMISSIONS="no" ROBOT="yes"
+    SKIP_PERMISSIONS="no" ROBOT="yes" ROBOT_APPROVAL="strict"
     # shellcheck disable=SC2034  # CODEX_NETWORK 由 lib/adapters/codex.sh 的 tool_build_args 读取
     SANDBOX_MODE="workspace-write" CODEX_NETWORK="yes" AGY_EXTRA_ARGS=""
     MODE="sshfs" REWRITE_BASH="no" REWRITE_LOCAL_REGEX=""
@@ -117,6 +117,7 @@ load_host_config() {
     [[ -n "$REMOTE_HOST" ]] || err+=("REMOTE_HOST 为空")
     [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) || err+=("SSH_PORT 非法: ${SSH_PORT}")
     [[ "$ROBOT" == yes || "$ROBOT" == no ]] || err+=("ROBOT 只能是 yes/no")
+    [[ "$ROBOT_APPROVAL" == strict || "$ROBOT_APPROVAL" == guarded-auto ]] || err+=("ROBOT_APPROVAL 只能是 strict/guarded-auto")
     [[ "$SKIP_PERMISSIONS" == yes || "$SKIP_PERMISSIONS" == no ]] || err+=("SKIP_PERMISSIONS 只能是 yes/no")
     [[ "$ROBOT" == yes && "$SKIP_PERMISSIONS" == yes ]] && \
         err+=("ROBOT=yes 的主机禁止 SKIP_PERMISSIONS=yes(真机安全,fail closed)")
@@ -851,6 +852,9 @@ write_claude_settings() {
         local rules="${G_SDIR}/empty.regex"
         if [[ "$ROBOT" == yes ]]; then rules="${G_SDIR}/robot.regex"; else : > "$rules" || return 1; fi
         pre="$(printf '%q %q' "$RC_GUARD" "$rules")"
+        if [[ "$ROBOT" == yes && "${ROBOT_APPROVAL:-strict}" == guarded-auto ]]; then
+            pre+=" --ask-high-risk"
+        fi
         if [[ "${RC_REWRITE:-no}" == yes ]]; then
             local lre="$REWRITE_LOCAL_REGEX"
             [[ -z "$lre" && "$P_MODE" == sync ]] && lre='^git([[:space:]]|$)'
@@ -1186,18 +1190,19 @@ cmd_gen_md() {
     [[ $rc -eq 0 || $rc -eq 3 ]] || exit 1
 }
 
-# ROBOT=yes 时由启动脚本钉死的权限模式(不弱于逐次人工确认),覆盖各工具全局配置中的 auto:
-#   Claude --permission-mode manual(2.1.332 的合法值无 default;manual = 逐次询问)
+# ROBOT=yes 默认(ROBOT_APPROVAL=strict)由启动脚本钉死逐次人工确认,覆盖全局 auto:
+#   Claude --permission-mode manual(2.1.332 合法值无 default;manual = 逐次询问)
 #   Codex  -a on-request
-#   agy    --mode accept-edits(agy 只有 accept-edits/auto/plan,没有逐次确认全部操作的模式;编辑自动接受,命令照常询问)
-# 透传或 conf 中只允许同等或更严的模式:
+#   agy    --mode accept-edits + permissions.ask=["command(*)"]
+# 显式 ROBOT_APPROVAL=guarded-auto 时各端启用带真机硬门禁的半自动档(见各 adapter 与 hosts.d/README.md)。
+# 透传或 AGY_EXTRA_ARGS 中始终只允许同等或更严的模式:
 RC_ROBOT_CLAUDE_MODES="manual default plan"
 RC_ROBOT_AGY_MODES="accept-edits plan"
 
 # cli_arg_violation <工具 claude|codex|agy> <ROBOT yes|no> <参数...>
 #   找到第一个会跳过权限、预先批准工具、关闭 hook、替换门禁/开发说明,或(ROBOT=yes)弱于人工确认的参数:
 #   输出该参数并返回 0;没有返回 1。透传参数(cmd_launch)与 conf 的 AGY_EXTRA_ARGS(load_host_config)共用。
-#   黑名单按 2026-11 的 claude 2.1.332 / codex / agy 1.5.19 --help 整理,CLI 新增同类参数时须补充。
+#   黑名单按 claude 2.1.332 / codex 0.177.4 / agy 1.6.0 实测参数整理,CLI 新增同类参数时须补充。
 cli_arg_violation() {
     local tool="$1" robot="$2" p prev="" val; shift 2
     for p in "$@"; do
@@ -1207,19 +1212,21 @@ cli_arg_violation() {
             *dangerously*|--yolo|--yolo=*|*bypassPermissions*|--full-auto) val="$p" ;;
             # 预先批准工具 = 对这些工具跳过询问
             --allowedTools|--allowedTools=*|--allowed-tools|--allowed-tools=*) val="$p" ;;
-            # Claude: --bare 跳过 settings 中的全部 hook(PreToolUse 门禁、sync 推送);再传 --settings 会替换门禁所在的 settings
-            --bare|--settings|--settings=*) [[ "$tool" == claude || "$robot" == yes ]] && val="$p" ;;
-            # Codex: 审批策略、沙箱、profile(可叠加任意配置)、-c 覆盖配置(含注入的开发说明);启动脚本已设置这些值,重复给出 codex 也会报错
-            --ask-for-approval=*|--sandbox=*|--profile|--profile=*|-c=*|--config=*) [[ "$tool" == codex ]] && val="$p" ;;
-            -a|--ask-for-approval|-s|--sandbox|-p) [[ "$tool" == codex ]] && val="$p" ;;
-            # 自动审批类: ROBOT=no 允许(与全局默认的自动模式一致),ROBOT=yes 拒绝
-            --approve-for-me) [[ "$robot" == yes ]] && val="$p" ;;
+            # Claude: --bare / --safe-mode 会跳过 settings 中的全部 hook(PreToolUse 门禁、sync 推送);
+            # 再传 --settings(agy Go flag 也认单横线 -settings)会替换门禁所在的 settings
+            --bare|--safe-mode|--settings|--settings=*) [[ "$tool" == claude || "$robot" == yes ]] && val="$p" ;;
+            -settings|-settings=*) [[ "$tool" == agy && "$robot" == yes ]] && val="$p" ;;
+            # Codex(clap 支持粘连短参 -anever/-sdanger-full-access/-pfoo/-cfoo=bar 与隐藏别名 --not-so-yolo):
+            --ask-for-approval|--ask-for-approval=*|--sandbox|--sandbox=*|--profile|--profile=*|--config|--config=*) [[ "$tool" == codex ]] && val="$p" ;;
+            -a|-a?*|-s|-s?*|-p|-p?*|-c?*) [[ "$tool" == codex ]] && val="$p" ;;
+            # 自动审批类: ROBOT=no 允许(与全局默认一致),ROBOT=yes 拒绝经 -- 透传
+            --approve-for-me|--not-so-yolo) [[ "$robot" == yes ]] && val="$p" ;;
             --permission-mode=*) [[ "$robot" == yes && " $RC_ROBOT_CLAUDE_MODES " != *" ${p#*=} "* ]] && val="$p" ;;
-            --mode=*) [[ "$robot" == yes && " $RC_ROBOT_AGY_MODES " != *" ${p#*=} "* ]] && val="$p" ;;
+            --mode=*|-mode=*) [[ "$tool" == agy && "$robot" == yes && " $RC_ROBOT_AGY_MODES " != *" ${p#*=} "* ]] && val="$p" ;;
         esac
         case "$prev" in
             --permission-mode) [[ "$robot" == yes && " $RC_ROBOT_CLAUDE_MODES " != *" $p "* ]] && val="$prev $p" ;;
-            --mode) [[ "$robot" == yes && " $RC_ROBOT_AGY_MODES " != *" $p "* ]] && val="$prev $p" ;;
+            --mode|-mode) [[ "$tool" == agy && "$robot" == yes && " $RC_ROBOT_AGY_MODES " != *" $p "* ]] && val="$prev $p" ;;
             # codex 的 -c/--config 带 key=value;claude/agy 的 -c 是 --continue,不带值
             -c|--config) [[ "$tool" == codex && "$p" == *=* ]] && val="$prev $p" ;;
         esac
@@ -1307,7 +1314,7 @@ cmd_launch() {
     echo "  模式: ${P_MODE}$([[ $P_MODE == sync ]] && echo '(本地真源,Edit/Write 后自动 rsync 推送)')"
     [[ "${RC_REWRITE:-no}" == yes ]] && echo "  Bash 改写: 未用 ssh 包裹的命令自动改写为 ssh ${SSH_DEST} \"cd ${P_DIR} && …\""
     echo "  开发说明: ${instr_note}"
-    [[ "$ROBOT" == yes ]] && echo "  真机主机: 已启用命令门禁(规则 ${RC_DENY_DEFAULT} + conf DENY_REGEX_EXTRA)"
+    [[ "$ROBOT" == yes ]] && echo "  真机主机: 已启用命令门禁(规则 ${RC_DENY_DEFAULT} + conf DENY_REGEX_EXTRA, 审批=${ROBOT_APPROVAL})"
     echo "  命令门禁: PATH 前置 ${G_SDIR}/bin(ssh$([[ $P_MODE == sshfs ]] && echo ' / git') 包装;ssh 到任一真机主机时应用真机规则;整仓库写操作需确认,有其他 AI 会话时拒绝)"
     [[ "$skip" == yes ]] && msg_warn "已跳过权限询问"
     export PATH="${G_SDIR}/bin:${PATH}" RC_SESSION_ID="$G_SID"

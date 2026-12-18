@@ -14,6 +14,7 @@
 | `PROJECTS` | 是* | | bash 数组,每项 `"名称=远程绝对路径"`;挂载到 `~/remote/<主机>/<名称>`。也可以只写在 [`<主机>.projects`](#项目登记文件-主机projects) 里 |
 | `DEFAULT_PROJECT` | 否 | 第一项 | 目标省略项目时使用 |
 | `ROBOT` | 否 | **yes** | `yes` = 连接真实执行器:禁止 `-y` 及其他跳过权限配置;任何会话 ssh 到这台主机时都应用真机规则 |
+| `ROBOT_APPROVAL` | 否 | strict | `ROBOT=yes` 下的审批档:`strict` = 逐次人工确认;`guarded-auto` = 保留全部真机硬门禁(`remote-guard.sh` + Claude `PreToolUse`),常规开发命令自动放行;**边界**: Claude 经 `guard-bash.sh --ask-high-risk` 对 `git commit/push/reset`/`rm -r`/包管理强制询问;Codex 用 `--approve-for-me`(workspace-write 沙箱);agy 用按 token 匹配的本地 `deny`/`ask` 并禁直接调用 `*/ssh`(但 `agy` 无法检视 `ssh` 字符串内部的非 `robot-deny`/`repo-write` 命令,需对每条远程命令逐次确认请用 `strict`) |
 | `SKIP_PERMISSIONS` | 否 | no | 仅 `ROBOT="no"` 时允许 `yes` |
 | `DENY_REGEX_EXTRA` | 否 | () | 追加的拦截正则(ERE);对所有会话中 ssh 到任一真机主机的命令生效 |
 | `SSHFS_EXTRA_OPTS` | 否 | () | 追加的 sshfs `-o` 选项 |

@@ -30,8 +30,11 @@ tool_build_args() {
     [[ -s "${G_INSTR:-}" ]] || die "开发说明缺失,拒绝启动"
     TOOL_ARGS+=(--append-system-prompt-file "$G_INSTR")
     [[ "$skip" == yes ]] && TOOL_ARGS+=(--dangerously-skip-permissions)
-    # 真机主机钉逐次人工确认,覆盖全局 defaultMode(如 auto);透传只允许 manual/plan(见 cli_arg_violation)
-    [[ "$ROBOT" == yes ]] && TOOL_ARGS+=(--permission-mode manual)
+    # 真机主机默认(strict)钉逐次人工确认,覆盖全局 defaultMode(如 auto);
+    # guarded-auto 下切 auto 但仍完整保留 PreToolUse(guard-bash.sh --ask-high-risk) + remote-guard.sh 双重门禁。
+    if [[ "$ROBOT" == yes ]]; then
+        [[ "${ROBOT_APPROVAL:-strict}" == guarded-auto ]] && TOOL_ARGS+=(--permission-mode auto) || TOOL_ARGS+=(--permission-mode manual)
+    fi
     return 0
 }
 

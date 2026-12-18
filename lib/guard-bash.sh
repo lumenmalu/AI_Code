@@ -3,8 +3,8 @@
 # guard-bash.sh - Claude Code PreToolUse(Bash) hook: 可选的远程改写 + 真机命令拦截
 #
 # 用法(由 remote-common.sh 生成的 --settings 调用):
-#   guard-bash.sh <规则文件>
-#   guard-bash.sh <规则文件> --rewrite <ssh目标> <远程目录> <本地目录> <本地执行正则>
+#   guard-bash.sh <规则文件> [--ask-high-risk]
+#   guard-bash.sh <规则文件> [--ask-high-risk] --rewrite <ssh目标> <远程目录> <本地目录> <本地执行正则>
 #
 # 改写(--rewrite):
 #   - 已显式 ssh 的命令不改: 去掉开头的 VAR=值 赋值(如 RC_CONFIRM=…)和 env/timeout/nice/command 包装后以 ssh 开头
@@ -25,12 +25,19 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/rules-match.sh" 2>/dev/n
 sq() { local s="${1//\'/\'\\\'\'}"; printf "'%s'" "$s"; }
 block() { echo "remote-ai guard: $*。如确需执行,请用户在自己的终端手动运行。" >&2; exit 2; }
 
-rules="${1:-}"
-rewrite=0 dest="" rdir="" ldir="" local_re=""
-if [[ "${2:-}" == --rewrite ]]; then
-    [[ $# -ge 5 ]] || block "改写参数不完整,已阻止"
-    rewrite=1 dest="$3" rdir="$4" ldir="$5" local_re="${6:-}"
-fi
+rules="${1:-}"; shift || true
+ask_high_risk=0 rewrite=0 dest="" rdir="" ldir="" local_re=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ask-high-risk) ask_high_risk=1; shift ;;
+        --rewrite)
+            [[ $# -ge 4 ]] || block "改写参数不完整,已阻止"
+            rewrite=1 dest="$2" rdir="$3" ldir="$4" local_re="${5:-}"
+            shift 4; [[ $# -gt 0 ]] && shift || true
+            ;;
+        *) block "未知参数: $1,已阻止" ;;
+    esac
+done
 
 [[ -n "$rules" && -r "$rules" ]] || block "规则文件不可读(${rules}),已阻止"
 command -v jq >/dev/null 2>&1 || block "缺少 jq,无法解析命令,已阻止"
@@ -79,7 +86,34 @@ case $rc in
     *) block "${RULE_ERR:-规则匹配失败},已阻止" ;;
 esac
 
-if [[ "$final" != "$cmd" ]]; then
+need_ask=0
+if [[ $ask_high_risk -eq 1 ]]; then
+    norm_final="$(rules_normalize "$final")"
+    # guarded-auto 下仍强制人工确认的高危写操作(含 ssh 远程命令内部):
+    # git commit/push/reset/clean/checkout/switch/restore/rebase/merge/cherry-pick/revert/branch -d|-D/tag -d/stash drop|clear|pop|apply
+    # rm -rf / --recursive、以及包管理器安装/卸载/升级
+    high_risk_re='(^|[;&|(!{[:space:]])(git([[:space:]]+(-[cC][[:space:]]+[^[:space:]]+|--(git-dir|work-tree|namespace|exec-path|config-env)(=|[[:space:]]+)[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(commit|push|reset|clean|checkout|switch|restore|rebase|merge|cherry-pick|revert|am|branch[[:space:]]+(-[dD]|--delete)|tag[[:space:]]+-[dD]|stash[[:space:]]+(drop|clear|pop|apply))([[:space:]]|$|[;&|)])|rm[[:space:]]+([^;&|]*[[:space:]])?(-[A-Za-z]*r[A-Za-z]*|--recursive)([[:space:]]|$|[;&|)])|(apt|apt-get|dpkg|pip|pip3|pipx|npm|pnpm|yarn)[[:space:]]+([^;&|]*[[:space:]])?(install|uninstall|remove|purge|upgrade|full-upgrade|autoremove)([[:space:]]|$|[;&|)]))'
+    hrc=0
+    printf '%s' "$norm_final" | grep -zqE -- "$high_risk_re" 2>/dev/null || hrc=$?
+    case $hrc in
+        0) need_ask=1 ;;
+        1) ;;
+        *) block "高危询问正则匹配失败,已阻止" ;;
+    esac
+fi
+
+if [[ "$final" != "$cmd" && $need_ask -eq 1 ]]; then
+    jq -c --arg c "$final" '{hookSpecificOutput: {hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+        permissionDecisionReason: "guarded-auto: 高危写操作(git写/rm -r/包管理)需人工确认",
+        updatedInput: (.tool_input + {command: $c})}}' <<<"$input" \
+        || block "生成改写与询问结果失败,已阻止"
+elif [[ $need_ask -eq 1 ]]; then
+    jq -cn '{hookSpecificOutput: {hookEventName: "PreToolUse",
+        permissionDecision: "ask",
+        permissionDecisionReason: "guarded-auto: 高危写操作(git写/rm -r/包管理)需人工确认"}}' \
+        || block "生成询问结果失败,已阻止"
+elif [[ "$final" != "$cmd" ]]; then
     jq -c --arg c "$final" '{hookSpecificOutput: {hookEventName: "PreToolUse",
         updatedInput: (.tool_input + {command: $c})}}' <<<"$input" \
         || block "生成改写结果失败,已阻止"
